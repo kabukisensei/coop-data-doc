@@ -1818,3 +1818,19 @@ def test_live_only_repo_not_on_disk_keeps_saved_settings(tmp_path: Path):
     saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert saved["layers"] == {"gold": {"schemas": ["gold"], "paths": []}}
     assert saved["include_schemas"] == ["gold"]
+
+
+def test_rerun_keeps_a_saved_unlayered_schema_the_scan_no_longer_finds(tmp_path: Path):
+    # "archive" is included without a layer and is not in today's snapshot: it
+    # is offered checked in the no-layer list, so a default re-run keeps it.
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"bronze": {"schemas": ["bronze"], "paths": []}},
+        include_schemas=["bronze", "archive"],
+    )
+    io = ScriptedIO()
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    offered = {c.value: c.checked for c in io.choices["no_layer"]}
+    assert offered == {"gold": False, "silver": False, "staging": False, "archive": True}
+    assert config.include_schemas == ["bronze", "archive"]

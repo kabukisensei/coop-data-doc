@@ -660,9 +660,18 @@ def _ask_layer_schemas(
             layer_schemas[layer] = chosen
             assigned = {schema.lower() for schema in chosen}
             remaining = [schema for schema in remaining if schema.lower() not in assigned]
-        # catch-all: document a schema without forcing a layer on it
+        # catch-all: document a schema without forcing a layer on it. A saved
+        # unlayered schema the scan no longer finds stays offered, checked, so
+        # a re-run round-trips it.
+        offered = {schema.lower() for schema in remaining}
+        offered |= {schema.lower() for layer in VALID_LAYERS for schema in layer_schemas[layer]}
+        saved_unlayered = [
+            schema
+            for schema in (existing.include_schemas if existing else [])
+            if schema.lower() not in layered_prior and schema.lower() not in offered
+        ]
         no_layer: list[str] = []
-        if remaining:
+        if remaining or saved_unlayered:
             choices = [
                 WizardChoice(
                     name,
@@ -671,6 +680,7 @@ def _ask_layer_schemas(
                 )
                 for name in remaining
             ]
+            choices += [WizardChoice(name, value=name, checked=True) for name in saved_unlayered]
             no_layer = io.checkbox(
                 "no_layer",
                 "Include WITHOUT a layer — schemas to document with automatic layer "
