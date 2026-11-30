@@ -147,3 +147,155 @@ def test_a_config_without_live_sources_is_untouched(tmp_path: Path):
     _, ids, _, warnings = build(config)
     assert ("coop_dev_lh.dbo", "customers") in ids
     assert categories(warnings) == []
+
+
+# --- column lineage through a folded reference (#125) --------------------------------------
+
+WH_STAGING = "CREATE TABLE dbo.staging (customer_id int);\n"
+WH_VIEW_DBO = "CREATE VIEW dbo.v_customers AS SELECT customer_id FROM coop_dev_lh.dbo.customers;\n"
+WH_LOADER = (
+    "CREATE PROCEDURE dbo.load_customers AS\nBEGIN\n"
+    "    INSERT INTO coop_dev_lh.dbo.customers (customer_id) SELECT customer_id FROM dbo.staging;\nEND;\n"
+)
+WH_LOADER_2 = (
+    "CREATE PROCEDURE dbo.load_customers_2 AS\nBEGIN\n"
+    "    INSERT INTO coop_dev_lh.dbo.customers (customer_id) SELECT customer_id FROM dbo.staging_2;\nEND;\n"
+)
+
+
+def _column_sources(tmp_path: Path, object_name: str, column: str) -> list[str]:
+    from click.testing import CliRunner
+
+    from coop_data_doc.cli import cli as main
+
+    result = CliRunner().invoke(
+        main,
+        ["lineage", object_name, "--column", column, "--config", str(tmp_path / "coop-data-doc.yml")],
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)["source_columns"]
+
+
+def _scan(tmp_path: Path, *extra: str):
+    from click.testing import CliRunner
+
+    from coop_data_doc.cli import cli as main
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "scan",
+            "--non-interactive",
+            "--strict",
+            "--jobs",
+            "1",
+            "--config",
+            str(tmp_path / "coop-data-doc.yml"),
+            *extra,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    return (tmp_path / "data-docs" / "graph.json").read_bytes()
+
+
+def test_a_view_over_a_folded_reference_resolves_its_column_to_the_real_table(tmp_path: Path):
+    config = estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+        },
+    )
+    graph, ids, _flows, warnings = build(config)
+    view = graph.nodes[ids[("dbo", "v_customers")]]
+    assert view.metadata["column_lineage"] == {"customer_id": ["dbo.customers.customer_id"]}
+    assert categories(warnings) == []
+    _scan(tmp_path)
+    # View only: the trace stops at the real table's column, no "unresolved node".
+    assert _column_sources(tmp_path, "dbo.v_customers", "customer_id") == ["dbo.customers.customer_id"]
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == ["dbo.customers.customer_id"]
+
+
+def test_a_writer_into_a_folded_reference_keeps_its_column_sources(tmp_path: Path):
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+        },
+    )
+    cold = _scan(tmp_path, "--no-parse-cache")
+    graph = json.loads(cold)
+    proc = graph["nodes"]["stored_proc:dbo.load_customers"]["metadata"]["dml_column_lineage"]
+    assert proc == {"gold_table:dbo.customers": {"customer_id": ["dbo.staging.customer_id"]}}, (
+        "keyed by the real table"
+    )
+    assert "gold_table:coop_dev_lh.dbo.customers" not in graph["nodes"]
+    # With the writer present the trace reaches the staging column, from the table and through the view.
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == ["dbo.staging.customer_id"]
+    assert _column_sources(tmp_path, "dbo.v_customers", "customer_id") == ["dbo.staging.customer_id"]
+    # A warm scan (parse cache replay) is byte-identical to the cold one.
+    assert _scan(tmp_path) == cold
+
+
+def test_two_writers_into_a_folded_reference_are_merged_not_overwritten(tmp_path: Path):
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Tables/dbo.staging_2.sql": WH_STAGING.replace("staging", "staging_2"),
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+            "live/warehouse/Stored Procedures/dbo.load_customers_2.sql": WH_LOADER_2,
+            # one proc also writes it under its local name: both keys merge into one
+            "live/warehouse/Stored Procedures/dbo.load_both.sql": (
+                "CREATE PROCEDURE dbo.load_both AS\nBEGIN\n"
+                "    INSERT INTO coop_dev_lh.dbo.customers (customer_id) SELECT customer_id FROM dbo.staging;\n"
+                "    INSERT INTO dbo.customers (customer_id) SELECT customer_id FROM dbo.staging_2;\nEND;\n"
+            ),
+        },
+    )
+    _scan(tmp_path)
+    graph = json.loads((tmp_path / "data-docs" / "graph.json").read_bytes())
+    both = graph["nodes"]["stored_proc:dbo.load_both"]["metadata"]["dml_column_lineage"]
+    assert both == {
+        "gold_table:dbo.customers": {"customer_id": ["dbo.staging.customer_id", "dbo.staging_2.customer_id"]}
+    }
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == [
+        "dbo.staging.customer_id",
+        "dbo.staging_2.customer_id",
+    ]
+
+
+def test_an_ambiguous_or_unknown_database_leaves_the_column_unresolved(tmp_path: Path):
+    config = estate(
+        tmp_path,
+        {
+            # the lakehouse database is named by no live source here: the stub stays
+            "live/warehouse/Views/dbo.v_other.sql": (
+                "CREATE VIEW dbo.v_other AS SELECT customer_id FROM other_db.dbo.customers;\n"
+            ),
+            # the same name in both live sources: ambiguous, the stub stays
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+        },
+    )
+    graph, ids, _flows, warnings = build(config)
+    assert "cross_database_ambiguous" in categories(warnings)
+    assert graph.nodes[ids[("dbo", "v_other")]].metadata["column_lineage"] == {
+        "customer_id": ["other_db.dbo.customers.customer_id"]
+    }
+    assert graph.nodes[ids[("dbo", "v_customers")]].metadata["column_lineage"] == {
+        "customer_id": ["coop_dev_lh.dbo.customers.customer_id"]
+    }
+    _scan(tmp_path)
+    # The stubs stay as placeholder nodes, so each trace stops at the placeholder's
+    # own column and never reaches a real table it was not proven to be.
+    assert _column_sources(tmp_path, "dbo.v_other", "customer_id") == ["other_db.dbo.customers.customer_id"]
+    assert _column_sources(tmp_path, "dbo.v_customers", "customer_id") == [
+        "coop_dev_lh.dbo.customers.customer_id"
+    ]
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == ["dbo.customers.customer_id"]

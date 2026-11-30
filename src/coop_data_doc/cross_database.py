@@ -141,6 +141,18 @@ def link(graph: LineageGraph, config: Config) -> list[ParseWarning]:
             elif not kept.evidence and edge.evidence:
                 kept.evidence = edge.evidence
         graph.replace_edges(list(deduped.values()))
+        # The stub's identity is also inside metadata: a writer's dml_column_lineage
+        # is keyed by the three-part stub's id, and a reader's column_lineage names
+        # its columns as ``lh.dbo.customers.customer_id``. Carry both to the real
+        # object, or its column trace stops at an "unresolved node" (#125).
+        for node_id in sorted(redirect):
+            stub, target = graph.nodes[node_id], graph.nodes[redirect[node_id]]
+            graph.move_column_metadata(
+                node_id,
+                target.id,
+                f"{stub.schema_name}.{stub.name}",
+                f"{target.schema_name}.{target.name}",
+            )
         for node_id in redirect:
             del graph.nodes[node_id]
     return sorted(warnings, key=lambda w: (w.category, w.file, w.message))

@@ -265,18 +265,55 @@ class LineageGraph(BaseModel):
         # ``dml_column_lineage`` is keyed by the TARGET table's id, written by the
         # parser as a gold table before layering retyped it (#77). Rewrite those
         # keys too, or every column trace into a silver/bronze target misses.
-        for other in self.nodes.values():
-            dml = other.metadata.get("dml_column_lineage")
-            if isinstance(dml, dict) and node_id in dml:
-                moved = dml.pop(node_id)
-                existing = dml.get(new_id)
-                if isinstance(existing, dict):
-                    for col, sources in moved.items():
-                        existing[col] = sorted(set(existing.get(col, [])) | set(sources))
-                else:
-                    dml[new_id] = moved
+        self.move_column_metadata(node_id, new_id)
         # merge if a node with the new id already existed
         return self.add_node(node).id
+
+    def move_column_metadata(self, old_id: str, new_id: str, old_name: str = "", new_name: str = "") -> None:
+        """Carry column-level metadata from one node identity to another, in place.
+
+        Every writer's ``dml_column_lineage`` keyed by ``old_id`` is re-keyed to
+        ``new_id`` (merged as a sorted union when both exist, never overwritten:
+        #78 keeps every writer's sources). When ``old_name`` and ``new_name`` are
+        given (normalized ``schema.object`` names), every source column written as
+        ``old_name.column`` in any ``column_lineage`` or ``dml_column_lineage``
+        mapping is rewritten to ``new_name.column``, so a column trace reaches the
+        node under its new name rather than an "unresolved node" (#125). The old
+        name is matched case-insensitively as a whole prefix; nothing else in the
+        source strings changes."""
+        prefix = (
+            old_name.lower() + "." if old_name and new_name and old_name.lower() != new_name.lower() else ""
+        )
+
+        def renamed(sources: list[str]) -> list[str]:
+            if not prefix:
+                return sources
+            return sorted(
+                {new_name + s[len(prefix) - 1 :] if s.lower().startswith(prefix) else s for s in sources}
+            )
+
+        for other in self.nodes.values():
+            dml = other.metadata.get("dml_column_lineage")
+            if isinstance(dml, dict):
+                if old_id in dml:
+                    moved = dml.pop(old_id)
+                    existing = dml.get(new_id)
+                    if isinstance(existing, dict):
+                        for col, sources in moved.items():
+                            existing[col] = sorted(set(existing.get(col, [])) | set(sources))
+                    else:
+                        dml[new_id] = moved
+                if prefix:
+                    for mapping in dml.values():
+                        if isinstance(mapping, dict):
+                            for col, sources in mapping.items():
+                                if isinstance(sources, list):
+                                    mapping[col] = renamed(sources)
+            columns = other.metadata.get("column_lineage")
+            if prefix and isinstance(columns, dict):
+                for col, sources in columns.items():
+                    if isinstance(sources, list):
+                        columns[col] = renamed(sources)
 
     def dml_column_sources(self, node_id: str, column: str) -> list[str]:
         """The source columns every direct upstream writer (proc, trigger) maps
