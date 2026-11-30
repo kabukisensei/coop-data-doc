@@ -20,22 +20,48 @@ _SNAPSHOT_MANIFEST = ".coop-data-doc-snapshot.json"
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+def snapshot_is_of(manifest: object, server: str, database: str) -> bool:
+    """True when a snapshot manifest says it was read from this server and database.
+
+    A snapshot folder outlives a config edit: when a live source is repointed at
+    another database (or server) but keeps its folder, the folder still holds the
+    previous database's objects. Its date is then not a read of the configured
+    database, and its age does not make the new target fresh. A manifest without
+    both names (an older tool wrote it) matches nothing. Names compare trimmed and
+    case-insensitively, as SQL Server and DNS read them."""
+    if not isinstance(manifest, dict):
+        return False
+    recorded = (manifest.get("server"), manifest.get("database"))
+    if not all(isinstance(value, str) and value.strip() for value in recorded):
+        return False
+    return (recorded[0].strip().casefold(), recorded[1].strip().casefold()) == (
+        server.strip().casefold(),
+        database.strip().casefold(),
+    )
+
+
 def live_snapshot_days(config: Config) -> dict[str, str]:
     """The day each live source's repo was last read from its dev database, by repo key.
 
     The day only (``YYYY-MM-DD``, UTC), so a second read on the same day leaves the
     docs byte-identical. A repo with no readable manifest is left out: an unknown age
-    is never shown as a date. Two live sources in one repo show the older read."""
+    is never shown as a date. So is a manifest another server or database wrote (the
+    source was repointed and not read again yet): that date is not a read of this
+    database. Two live sources in one repo show the older read."""
     days: dict[str, str] = {}
     for name in sorted(config.live_sources):
-        key = config.live_sources[name].repo
+        source = config.live_sources[name]
+        key = source.repo
         repo = config.repos.get(key)
         if repo is None:
             continue
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
-            taken = json.loads(path.read_text(encoding="utf-8")).get("taken_at")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            taken = manifest.get("taken_at")
         except (OSError, ValueError, AttributeError):
+            continue
+        if not snapshot_is_of(manifest, source.server, source.database):
             continue
         day = str(taken)[:10] if isinstance(taken, str) else ""
         if _DAY.fullmatch(day):
