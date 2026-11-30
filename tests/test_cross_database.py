@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from coop_data_doc.cli import run_pipeline
 from coop_data_doc.config import Config
 
@@ -299,3 +301,41 @@ def test_an_ambiguous_or_unknown_database_leaves_the_column_unresolved(tmp_path:
         "coop_dev_lh.dbo.customers.customer_id"
     ]
     assert _column_sources(tmp_path, "dbo.customers", "customer_id") == ["dbo.customers.customer_id"]
+
+
+def _drop_lakehouse_source(tmp_path: Path) -> None:
+    config = tmp_path / "coop-data-doc.yml"
+    text = config.read_text(encoding="utf-8")
+    line = "  dev_lakehouse: {server: lh.example, database: Coop_Dev_LH, repo: lakehouse, environment: dev}\n"
+    assert line in text
+    config.write_text(text.replace(line, ""), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("first_jobs", ["1", "4"])
+def test_the_fold_does_not_write_itself_into_the_parse_cache(tmp_path: Path, first_jobs: str):
+    """The fold rewrites column metadata after parsing. A warm replay (and a parallel
+    cold parse) built nodes that shared that metadata with the parse-cache entries,
+    so the rewritten names were saved in the cache under the unchanged file's hash.
+    Once the fold no longer applies, a warm scan must still match a cold one."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+        },
+    )
+    cache_file = tmp_path / ".coop-data-doc-parse-cache.json"
+    first = _scan(tmp_path, "--jobs", first_jobs)  # no cache yet: a cold parse (a pool at --jobs 4)
+    first_cache = cache_file.read_bytes()
+    assert _scan(tmp_path) == first  # warm replay, folded again
+    assert cache_file.read_bytes() == first_cache, "the fold changed the parse cache"
+
+    _drop_lakehouse_source(tmp_path)
+    warm = _scan(tmp_path)  # unchanged files: replayed from the cache
+    cold = _scan(tmp_path, "--no-parse-cache")
+    assert json.loads(cold)["nodes"]["view:dbo.v_customers"]["metadata"]["column_lineage"] == {
+        "customer_id": ["coop_dev_lh.dbo.customers.customer_id"]
+    }
+    assert warm == cold
