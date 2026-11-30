@@ -1501,7 +1501,8 @@ def test_live_only_config_asks_layers_from_the_snapshot(tmp_path: Path):
     config = wizard.run_setup(config_path, io)
     assert config is not None
     assert LAYER_PROMPTS <= set(io.asked)
-    assert "local_sources" in io.asked and "sql_repo" not in io.asked
+    assert "local_sources" in io.asked
+    assert not any(i.startswith("SQL repo path") or i == "SQL_folders" for i in io.asked)
     bronze_values = [c.value for c in io.choices["bronze_layer"]]
     assert bronze_values == ["bronze", "gold", "silver", "staging", "__manual__"]
     assert [c.value for c in io.choices["no_layer"]] == ["staging"]
@@ -1596,15 +1597,16 @@ def test_live_only_rerun_with_defaults_round_trips_the_config(tmp_path: Path):
     assert config.catalog_dependencies == ["./Dependencies.json"]
     assert [(m.schema_name, m.model) for m in config.schema_mappings] == [("gold", "Sales Model")]
     # ...and answering every prefilled default again writes the same YAML, byte for byte
-    before = config_path.read_text(encoding="utf-8")
+    before = config_path.read_bytes()
     for advanced in (False, True):
         io = ScriptedIO({"advanced": advanced})
         wizard.run_setup(config_path, io)
         assert LAYER_PROMPTS <= set(io.asked)
         assert ("csv" in io.asked) is advanced  # schemas to drop: advanced only
-        after = config_path.read_text(encoding="utf-8")
+        after = config_path.read_bytes()
         assert yaml.safe_load(after) == yaml.safe_load(before)
         assert after == before
+        assert b"\r\n" not in after
 
 
 def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
@@ -1834,3 +1836,65 @@ def test_rerun_keeps_a_saved_unlayered_schema_the_scan_no_longer_finds(tmp_path:
     offered = {c.value: c.checked for c in io.choices["no_layer"]}
     assert offered == {"gold": False, "silver": False, "staging": False, "archive": True}
     assert config.include_schemas == ["bronze", "archive"]
+
+
+def test_live_only_empty_layer_selection_is_re_asked_over_jsonl(tmp_path: Path):
+    # Same as a local sql repo: an empty total selection re-asks the layers.
+    import io as _io
+    import json
+
+    config_path = make_live_only_estate(tmp_path)
+    empty_round = [("bronze_layer", []), ("silver_layer", []), ("gold_layer", []), ("no_layer", [])]
+    answers = [
+        ("project_name", ""),
+        ("local_sources", "none"),
+        ("output_dir", ""),
+        ("advanced", False),
+        *empty_round,
+        ("bronze_layer", ["bronze"]),
+        ("silver_layer", []),
+        ("gold_layer", []),
+        ("no_layer", []),
+    ]
+    stdin = _io.StringIO("".join(json.dumps({"id": i, "answer": a}) + "\n" for i, a in answers))
+    stdout = _io.StringIO()
+    config = wizard.run_setup(config_path, wizard_io.JsonlWizardIO(stdin, stdout))
+    assert config is not None
+    prompts = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    asked = [p["id"] for p in prompts if p.get("type") not in ("hello", "notice", "progress")]
+    assert asked == [i for i, _ in answers]
+    assert config.include_schemas == ["bronze"]
+
+
+def test_power_bi_only_on_disk_scan_asks_no_layer_questions(tmp_path: Path):
+    # A real scan of an on-disk Power BI repo finds no SQL schemas: no layer,
+    # drop or mapping questions; the saved layer settings are carried through.
+    write_pbi_model(tmp_path / "pbi-repo", "Sales", "v_sales", "dbo")
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="PBI",
+            repos={"powerbi": {"path": "./pbi-repo", "include": ["**/*.tmdl"], "exclude": []}},
+            mappings=[],
+            layers={"gold": {"schemas": ["mart"], "paths": []}},
+            include_schemas=["mart"],
+            ignore_schemas=["tmp"],
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            "advanced": True,
+            "Power BI_folders": lambda choices: [c.value for c in choices],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert any("Scanning your repos" in n for n in io.notices)  # the scan really ran
+    assert not any("could not scan" in n for n in io.notices)
+    assert not LAYER_PROMPTS & set(io.asked)
+    assert not {"csv", "keep_mappings", "add_mapping"} & set(io.asked)
+    assert config.layers["gold"].schemas == ["mart"]
+    assert (config.include_schemas, config.ignore_schemas) == (["mart"], ["tmp"])
