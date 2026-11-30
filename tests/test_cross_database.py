@@ -368,3 +368,42 @@ def test_the_fold_renames_only_the_folded_object_not_longer_names_that_start_wit
     assert graph.nodes[ids[("dbo", "v_four")]].metadata["column_lineage"] == {
         "id": ["coop_dev_lh.dbo.customers.orders.id"]
     }
+
+
+def test_a_writer_reading_a_folded_reference_traces_to_the_real_table(tmp_path: Path):
+    """The fold rewrites dml_column_lineage source values too, not only its keys."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.target.sql": "CREATE TABLE dbo.target (customer_id int);\n",
+            "live/warehouse/Stored Procedures/dbo.load_target.sql": (
+                "CREATE PROCEDURE dbo.load_target AS\nBEGIN\n"
+                "    INSERT INTO dbo.target (customer_id) SELECT customer_id FROM coop_dev_lh.dbo.customers;\nEND;\n"
+            ),
+        },
+    )
+    graph = json.loads(_scan(tmp_path))
+    proc = graph["nodes"]["stored_proc:dbo.load_target"]["metadata"]["dml_column_lineage"]
+    assert proc == {"gold_table:dbo.target": {"customer_id": ["dbo.customers.customer_id"]}}
+    assert _column_sources(tmp_path, "dbo.target", "customer_id") == ["dbo.customers.customer_id"]
+
+
+def test_two_writers_with_their_own_sources_into_a_folded_reference_both_count(tmp_path: Path):
+    """Each writer reads a different table, so the trace shows both only if neither
+    writer's re-keyed lineage replaced the other's."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Tables/dbo.staging_2.sql": WH_STAGING.replace("staging", "staging_2"),
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+            "live/warehouse/Stored Procedures/dbo.load_customers_2.sql": WH_LOADER_2,
+        },
+    )
+    _scan(tmp_path)
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == [
+        "dbo.staging.customer_id",
+        "dbo.staging_2.customer_id",
+    ]
