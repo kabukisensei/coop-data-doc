@@ -726,3 +726,22 @@ def test_a_token_handed_over_in_the_environment_is_used_as_is(monkeypatch):
         subprocess, "run", lambda *a, **k: pytest.fail("no sign-in when a token is handed over")
     )
     assert live._entra_token(load_source()) == "handed-token"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "matches"),
+    [
+        ({"server": "wh.example", "database": "Coop Dev"}, True),
+        ({"server": " WH.Example ", "database": "coop dev\t"}, True),  # trimmed, any case
+        ({"server": "wh.example", "database": "Coop Dev 2"}, False),
+        ({"server": "wh.example"}, False),  # database missing
+        ({"server": "wh.example", "database": "  "}, False),  # database blank
+        ({"server": "wh.example", "database": 7}, False),  # not text
+        ({"server": None, "database": "Coop Dev"}, False),
+        (["wh.example", "Coop Dev"], False),  # not a manifest object
+    ],
+)
+def test_snapshot_is_of_compares_trimmed_names_in_any_case_and_needs_both(manifest, matches):
+    from coop_data_doc.coverage import snapshot_is_of
+
+    assert snapshot_is_of(manifest, "wh.example", "Coop Dev") is matches

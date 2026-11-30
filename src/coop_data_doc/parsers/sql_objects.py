@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from collections.abc import Callable
@@ -111,9 +112,13 @@ def _add_edge(graph: LineageGraph, edge: Edge, contribution: _Contribution | Non
 def _replay_entry(graph: LineageGraph, entry: ParseCacheEntry, warnings: list[ParseWarning]) -> None:
     """Replay a cached file contribution into the graph IN THE SAME ORDER as a
     cold parse: nodes (insertion order) then edges (sorted-by-key order), via the
-    same add_node/add_edge the parser used, then append the file's warnings."""
+    same add_node/add_edge the parser used, then append the file's warnings.
+    Each node is built from a deep copy: validation keeps the cached nested
+    metadata (dicts/lists) by reference, and later passes rewrite node metadata
+    in place (the cross-database fold, layering), which would otherwise change
+    the cached entry and be written to the parse cache file."""
     for node_dict in entry.nodes.values():
-        graph.add_node(Node.model_validate(node_dict))
+        graph.add_node(Node.model_validate(copy.deepcopy(node_dict)))
     for edge_dict in entry.edges:
         graph.add_edge(Edge.model_validate(edge_dict))
     for warning_dict in entry.warnings:

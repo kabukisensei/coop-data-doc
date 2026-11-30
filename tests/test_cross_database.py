@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from coop_data_doc.cli import run_pipeline
 from coop_data_doc.config import Config
 
@@ -299,3 +301,109 @@ def test_an_ambiguous_or_unknown_database_leaves_the_column_unresolved(tmp_path:
         "coop_dev_lh.dbo.customers.customer_id"
     ]
     assert _column_sources(tmp_path, "dbo.customers", "customer_id") == ["dbo.customers.customer_id"]
+
+
+def _drop_lakehouse_source(tmp_path: Path) -> None:
+    config = tmp_path / "coop-data-doc.yml"
+    text = config.read_text(encoding="utf-8")
+    line = "  dev_lakehouse: {server: lh.example, database: Coop_Dev_LH, repo: lakehouse, environment: dev}\n"
+    assert line in text
+    config.write_text(text.replace(line, ""), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("first_jobs", ["1", "4"])
+def test_the_fold_does_not_write_itself_into_the_parse_cache(tmp_path: Path, first_jobs: str):
+    """The fold rewrites column metadata after parsing. A warm replay (and a parallel
+    cold parse) built nodes that shared that metadata with the parse-cache entries,
+    so the rewritten names were saved in the cache under the unchanged file's hash.
+    Once the fold no longer applies, a warm scan must still match a cold one."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+        },
+    )
+    cache_file = tmp_path / ".coop-data-doc-parse-cache.json"
+    first = _scan(tmp_path, "--jobs", first_jobs)  # no cache yet: a cold parse (a pool at --jobs 4)
+    first_cache = cache_file.read_bytes()
+    assert _scan(tmp_path) == first  # warm replay, folded again
+    assert cache_file.read_bytes() == first_cache, "the fold changed the parse cache"
+
+    _drop_lakehouse_source(tmp_path)
+    warm = _scan(tmp_path)  # unchanged files: replayed from the cache
+    cold = _scan(tmp_path, "--no-parse-cache")
+    assert json.loads(cold)["nodes"]["view:dbo.v_customers"]["metadata"]["column_lineage"] == {
+        "customer_id": ["coop_dev_lh.dbo.customers.customer_id"]
+    }
+    assert warm == cold
+
+
+def test_the_fold_renames_only_the_folded_object_not_longer_names_that_start_with_it(tmp_path: Path):
+    """`coop_dev_lh.dbo.[customers.v2]` and the four-part `coop_dev_lh.dbo.customers.orders`
+    start with the folded name `coop_dev_lh.dbo.customers.` but are other objects: they keep
+    their placeholders, and their column sources must keep pointing at them."""
+    config = estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+            "live/warehouse/Views/dbo.v_dotted.sql": (
+                "CREATE VIEW dbo.v_dotted AS SELECT id FROM coop_dev_lh.dbo.[customers.v2];\n"
+            ),
+            "live/warehouse/Views/dbo.v_four.sql": (
+                "CREATE VIEW dbo.v_four AS SELECT id FROM coop_dev_lh.dbo.customers.orders;\n"
+            ),
+        },
+    )
+    graph, ids, _flows, _warnings = build(config)
+    assert graph.nodes[ids[("dbo", "v_customers")]].metadata["column_lineage"] == {
+        "customer_id": ["dbo.customers.customer_id"]
+    }
+    assert graph.nodes[ids[("dbo", "v_dotted")]].metadata["column_lineage"] == {
+        "id": ["coop_dev_lh.dbo.customers.v2.id"]
+    }
+    assert graph.nodes[ids[("dbo", "v_four")]].metadata["column_lineage"] == {
+        "id": ["coop_dev_lh.dbo.customers.orders.id"]
+    }
+
+
+def test_a_writer_reading_a_folded_reference_traces_to_the_real_table(tmp_path: Path):
+    """The fold rewrites dml_column_lineage source values too, not only its keys."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.target.sql": "CREATE TABLE dbo.target (customer_id int);\n",
+            "live/warehouse/Stored Procedures/dbo.load_target.sql": (
+                "CREATE PROCEDURE dbo.load_target AS\nBEGIN\n"
+                "    INSERT INTO dbo.target (customer_id) SELECT customer_id FROM coop_dev_lh.dbo.customers;\nEND;\n"
+            ),
+        },
+    )
+    graph = json.loads(_scan(tmp_path))
+    proc = graph["nodes"]["stored_proc:dbo.load_target"]["metadata"]["dml_column_lineage"]
+    assert proc == {"gold_table:dbo.target": {"customer_id": ["dbo.customers.customer_id"]}}
+    assert _column_sources(tmp_path, "dbo.target", "customer_id") == ["dbo.customers.customer_id"]
+
+
+def test_two_writers_with_their_own_sources_into_a_folded_reference_both_count(tmp_path: Path):
+    """Each writer reads a different table, so the trace shows both only if neither
+    writer's re-keyed lineage replaced the other's."""
+    estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Tables/dbo.staging.sql": WH_STAGING,
+            "live/warehouse/Tables/dbo.staging_2.sql": WH_STAGING.replace("staging", "staging_2"),
+            "live/warehouse/Stored Procedures/dbo.load_customers.sql": WH_LOADER,
+            "live/warehouse/Stored Procedures/dbo.load_customers_2.sql": WH_LOADER_2,
+        },
+    )
+    _scan(tmp_path)
+    assert _column_sources(tmp_path, "dbo.customers", "customer_id") == [
+        "dbo.staging.customer_id",
+        "dbo.staging_2.customer_id",
+    ]
