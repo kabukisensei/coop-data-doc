@@ -1401,3 +1401,500 @@ def test_wizard_keeps_rare_settings_behind_one_question(tmp_path: Path, monkeypa
         "#112233",
         "#445566",
     )
+
+
+# --- live-source-only estates: the layer step is asked from the scanned snapshot ---
+
+
+class ScriptedIO(wizard_io.WizardIO):
+    """WizardIO that answers by prompt id and records every id asked.
+
+    ``answers`` maps a prompt id to a value, or (for checkboxes) to a callable
+    taking the offered choices. Anything unscripted takes the prompt's default;
+    an unscripted checkbox keeps what is pre-checked (pressing Enter)."""
+
+    def __init__(self, answers: dict | None = None):
+        self.answers = answers or {}
+        self.asked: list[str] = []
+        self.choices: dict[str, list] = {}
+        self.notices: list[str] = []
+
+    def _get(self, prompt_id, default):
+        self.asked.append(prompt_id)
+        return self.answers.get(prompt_id, default)
+
+    def text(self, prompt_id, message, default=""):
+        return self._get(prompt_id, default)
+
+    def path(self, prompt_id, message, default=""):
+        return self._get(prompt_id, default)
+
+    def confirm(self, prompt_id, message, default=False):
+        # "doesn't exist (yet). Use it anyway?" -> yes, unless scripted
+        return self._get(prompt_id, True if prompt_id.endswith("_missing") else default)
+
+    def select(self, prompt_id, message, choices, default=None):
+        return self._get(prompt_id, default or choices[0].value)
+
+    def checkbox(self, prompt_id, message, choices):
+        self.choices[prompt_id] = list(choices)
+        answer = self._get(prompt_id, None)
+        if callable(answer):
+            return answer(choices)
+        if answer is None:
+            return [c.value for c in choices if getattr(c, "checked", False)]
+        return answer
+
+    def notice(self, message):
+        self.notices.append(message)
+
+
+LAYER_PROMPTS = {"bronze_layer", "silver_layer", "gold_layer", "no_layer"}
+
+
+def make_live_only_estate(tmp_path: Path, **overrides) -> Path:
+    """A config whose only repo is a live source's snapshot folder (no `sql`
+    or `powerbi` repo), with SQL in four schemas, as `snapshot` writes it."""
+    live = tmp_path / "live_dev"
+    (live / "Tables").mkdir(parents=True)
+    (live / "Views").mkdir()
+    (live / "Tables" / "bronze.orders.sql").write_text(
+        "CREATE TABLE bronze.orders (id INT);\n", encoding="utf-8"
+    )
+    (live / "Tables" / "silver.orders.sql").write_text(
+        "CREATE TABLE silver.orders (id INT);\n", encoding="utf-8"
+    )
+    (live / "Tables" / "staging.tmp.sql").write_text("CREATE TABLE staging.tmp (id INT);\n", encoding="utf-8")
+    (live / "Views" / "gold.v_orders.sql").write_text(
+        "CREATE VIEW gold.v_orders AS SELECT id FROM silver.orders;\n", encoding="utf-8"
+    )
+    values = {
+        "project_name": "Live Estate",
+        "repos": {"live_dev": {"path": "./live_dev", "include": ["**/*.sql"], "exclude": []}},
+        "mappings": [],
+        "layers": {},
+        "output_dir": "./docs",
+        "site_dir": "./site",
+        "live_sources": {
+            "dev": {"server": "host.example", "database": "devdb", "repo": "live_dev", "environment": "dev"}
+        },
+    }
+    values.update(overrides)
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(render_config_yaml(**values), encoding="utf-8", newline="\n")
+    return config_path
+
+
+def test_live_only_config_asks_layers_from_the_snapshot(tmp_path: Path):
+    # The live repo is scanned; with no local sql repo the layer checkboxes are
+    # still asked and offer the live schemas. Checked schemas are layered and
+    # included; an unchecked one (staging) is left out.
+    config_path = make_live_only_estate(tmp_path)
+    io = ScriptedIO(
+        {
+            "bronze_layer": ["bronze"],
+            "silver_layer": ["silver"],
+            "gold_layer": ["gold"],
+            "no_layer": [],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert "local_sources" in io.asked
+    assert not any(i.startswith("SQL repo path") or i == "SQL_folders" for i in io.asked)
+    bronze_values = [c.value for c in io.choices["bronze_layer"]]
+    assert bronze_values == ["bronze", "gold", "silver", "staging", "__manual__"]
+    assert [c.value for c in io.choices["no_layer"]] == ["staging"]
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "silver": ["silver"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "silver", "gold"]  # staging unchecked -> out
+    assert sorted(config.repos) == ["live_dev"]
+    assert sorted(config.live_sources) == ["dev"]
+
+    # a re-run pre-checks what was saved
+    again = ScriptedIO()
+    rerun = wizard.run_setup(config_path, again)
+    assert rerun is not None
+    for layer in ("bronze", "silver", "gold"):
+        checked = [c.value for c in again.choices[f"{layer}_layer"] if c.checked]
+        assert checked == [layer]
+    assert [c.value for c in again.choices["no_layer"] if c.checked] == []
+    assert rerun.include_schemas == ["bronze", "silver", "gold"]
+
+
+def test_live_only_config_advanced_asks_schemas_to_drop(tmp_path: Path):
+    config_path = make_live_only_estate(tmp_path)
+    # "csv" is the id of the comma-separated "Schemas to DROP" prompt
+    io = ScriptedIO({"advanced": True, "gold_layer": ["gold", "staging"], "csv": "staging"})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert io.asked.count("csv") == 1
+    assert config.ignore_schemas == ["staging"]
+    assert config.include_schemas == ["gold", "staging"]
+    # the folder-layer step stays tied to a local sql repo
+    assert "layer_paths" not in io.asked
+
+
+def test_discovery_mode_power_bi_only_asks_no_layer_questions(tmp_path: Path):
+    # Nothing on disk to scan, Power BI only: unchanged, no layer questions,
+    # the saved layer settings are carried through.
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="PBI",
+            repos={"powerbi": {"path": "./pbi-repo", "include": ["**/*.tmdl"], "exclude": []}},
+            mappings=[],
+            layers={"gold": {"schemas": ["mart"], "paths": []}},
+            include_schemas=["mart"],
+            ignore_schemas=["tmp"],
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    for mode in ("powerbi", "none"):
+        io = ScriptedIO({"local_sources": mode, "advanced": True})
+        wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+        assert not LAYER_PROMPTS & set(io.asked)
+        assert not any(i.endswith("_layer") for i in io.asked)
+        saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert saved["layers"] == {"gold": {"schemas": ["mart"], "paths": []}}
+        assert saved["include_schemas"] == ["mart"]
+        assert saved["ignore_schemas"] == ["tmp"]
+
+
+def test_live_only_rerun_with_defaults_round_trips_the_config(tmp_path: Path):
+    (tmp_path / "Dependencies.json").write_text('{"version": 1, "dependencies": []}\n', encoding="utf-8")
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"bronze": {"schemas": ["bronze"], "paths": []}, "gold": {"schemas": ["gold"], "paths": []}},
+        include_schemas=["bronze", "gold", "silver"],  # silver: included without a layer
+        ignore_schemas=["staging"],
+        coverage={"live_dev": {"state": "partial", "scope": "dev database"}},
+        catalog_dependencies=["./Dependencies.json"],
+        mappings=[("gold", "Sales Model")],
+    )
+    # The first save normalizes the hand-written file (default branding, auth);
+    # every saved setting a re-run is about must come through it unchanged.
+    io = ScriptedIO()
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "gold", "silver"]
+    assert config.ignore_schemas == ["staging"]
+    assert sorted(config.repos) == ["live_dev"]
+    assert config.repos["live_dev"].path == "./live_dev"
+    assert sorted(config.live_sources) == ["dev"]
+    assert config.live_sources["dev"].database == "devdb"
+    assert config.coverage["live_dev"].state == "partial"
+    assert config.catalog_dependencies == ["./Dependencies.json"]
+    assert [(m.schema_name, m.model) for m in config.schema_mappings] == [("gold", "Sales Model")]
+    # ...and answering every prefilled default again writes the same YAML, byte for byte
+    before = config_path.read_bytes()
+    for advanced in (False, True):
+        io = ScriptedIO({"advanced": advanced})
+        wizard.run_setup(config_path, io)
+        assert LAYER_PROMPTS <= set(io.asked)
+        assert ("csv" in io.asked) is advanced  # schemas to drop: advanced only
+        after = config_path.read_bytes()
+        assert yaml.safe_load(after) == yaml.safe_load(before)
+        assert after == before
+        assert b"\r\n" not in after
+
+
+def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
+    # `setup --transport jsonl` drives the same run_setup through JsonlWizardIO.
+    import io as _io
+    import json
+
+    config_path = make_live_only_estate(tmp_path)
+    answers = [
+        ("project_name", ""),
+        ("local_sources", "none"),
+        ("output_dir", ""),
+        ("advanced", False),
+        ("bronze_layer", ["bronze"]),
+        ("silver_layer", []),
+        ("gold_layer", ["gold"]),
+        ("no_layer", []),
+    ]
+    stdin = _io.StringIO("".join(json.dumps({"id": i, "answer": a}) + "\n" for i, a in answers))
+    stdout = _io.StringIO()
+    config = wizard.run_setup(config_path, wizard_io.JsonlWizardIO(stdin, stdout))
+    assert config is not None
+    prompts = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    asked = [p["id"] for p in prompts if p.get("type") not in ("hello", "notice", "progress")]
+    assert asked == [i for i, _ in answers]
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "gold"]
+
+
+# --- round 2: live SQL + local Power BI, scans, notices, saved schemas ---
+
+PBI_PATH_ID = "Power BI repo path — the folder with your semantic models and reports_path"
+
+
+def write_pbi_model(pbi: Path, model: str, table: str, schema: str) -> None:
+    """A minimal TMDL model whose one table reads ``schema.table`` over M."""
+    defn = pbi / f"{model}.SemanticModel" / "definition"
+    (defn / "tables").mkdir(parents=True)
+    (defn / "model.tmdl").write_text("model Model\n\tculture: en-US\n", encoding="utf-8")
+    (defn / "tables" / f"{table}.tmdl").write_text(
+        f"table {table}\n"
+        "\tcolumn id\n"
+        "\t\tdataType: int64\n"
+        f"\tpartition {table} = m\n"
+        "\t\tmode: import\n"
+        "\t\tsource =\n"
+        "\t\t\t\tlet\n"
+        '\t\t\t\t    Source = Sql.Database("srv", "wh"),\n'
+        f'\t\t\t\t    d = Source{{[Schema="{schema}",Item="{table}"]}}[Data]\n'
+        "\t\t\t\tin\n"
+        "\t\t\t\t    d\n",
+        encoding="utf-8",
+    )
+
+
+def make_live_sql_with_local_pbi(tmp_path: Path) -> Path:
+    """Live snapshot SQL + a local on-disk Power BI repo. The models read their
+    views from schema ``dbo``, where nothing lives, so each needs a mapping:
+    Sales's view is in a COMMON schema, Finance's in a schema named like the
+    model, and Ops's view name exists in two schemas (a pick, or typed)."""
+    config_path = make_live_only_estate(tmp_path)
+    views = tmp_path / "live_dev" / "Views"
+    for schema, name in (
+        ("common", "v_sales"),
+        ("finance", "v_budget"),
+        ("common", "v_status"),
+        ("ops", "v_status"),
+    ):
+        (views / f"{schema}.{name}.sql").write_text(
+            f"CREATE VIEW {schema}.{name} AS SELECT 1 AS id;\n", encoding="utf-8"
+        )
+    pbi = tmp_path / "pbi-repo"
+    write_pbi_model(pbi, "Sales", "v_sales", "dbo")
+    write_pbi_model(pbi, "Finance", "v_budget", "dbo")
+    write_pbi_model(pbi, "Ops", "v_status", "dbo")
+    return config_path
+
+
+def live_pbi_answers(**extra) -> dict:
+    answers = {
+        "local_sources": "powerbi",
+        PBI_PATH_ID: "./pbi-repo",
+        "Power BI_folders": lambda choices: [c.value for c in choices],
+        "bronze_layer": [],
+        "silver_layer": [],
+        "gold_layer": ["common", "finance", "ops"],
+        "no_layer": [],
+    }
+    answers.update(extra)
+    return answers
+
+
+def test_live_sql_with_local_power_bi_proposes_common_and_model_named_schemas(tmp_path: Path):
+    # Power BI models taking their views from a common schema, or from a schema
+    # matching the model's own name, get a "map X -> schema" proposal when the
+    # SQL comes from a live snapshot; "Type a schema name myself" still works.
+    config_path = make_live_sql_with_local_pbi(tmp_path)
+    io = ScriptedIO(live_pbi_answers(map_Ops="__manual__", manual_schema="ops"))
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert "map_Sales_to_common" in io.asked
+    assert "map_Finance_to_finance" in io.asked
+    assert "map_Ops" in io.asked and "manual_schema" in io.asked
+    assert "add_mapping" not in io.asked  # proposed from the scan, nothing typed blind
+    assert sorted((m.schema_name, m.model) for m in config.schema_mappings) == [
+        ("common", "Sales"),
+        ("finance", "Finance"),
+        ("ops", "Ops"),
+    ]
+    assert sorted(config.repos) == ["live_dev", "powerbi"]
+
+    # a re-run keeps the saved mappings (keep_mappings) and proposes nothing new
+    again = ScriptedIO()  # every prefilled default
+    rerun = wizard.run_setup(config_path, again)
+    assert rerun is not None
+    assert "keep_mappings" in again.asked
+    assert not [i for i in again.asked if i.startswith("map_")]
+    assert sorted((m.schema_name, m.model) for m in rerun.schema_mappings) == [
+        ("common", "Sales"),
+        ("finance", "Finance"),
+        ("ops", "Ops"),
+    ]
+
+
+def test_live_sql_with_uncloned_power_bi_falls_back_to_typed_mappings(tmp_path: Path):
+    # Power BI repo configured but not on disk: no proposal is possible, so the
+    # manual view-schema -> model prompt is asked (and its answer written).
+    config_path = make_live_only_estate(tmp_path)
+    answers = iter([True, False])
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            PBI_PATH_ID: "./pbi-repo",
+            "gold_layer": ["gold"],
+            "mapping_schema": "gold",
+            "mapping_model": "Sales",
+        }
+    )
+    real_confirm = io.confirm
+
+    def confirm(prompt_id, message, default=False):
+        if prompt_id == "add_mapping":
+            io.asked.append(prompt_id)
+            return next(answers)
+        return real_confirm(prompt_id, message, default)
+
+    io.confirm = confirm
+    wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+    assert io.asked.count("add_mapping") == 2
+    assert not [i for i in io.asked if i.startswith("map_")]
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["schema_mappings"] == [{"schema": "gold", "model": "Sales"}]
+
+
+def test_live_repo_on_disk_is_scanned_when_power_bi_repo_is_not_cloned(tmp_path: Path):
+    config_path = make_live_only_estate(tmp_path)
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            PBI_PATH_ID: "./pbi-repo",
+            "gold_layer": ["gold"],
+            "add_mapping": False,
+        }
+    )
+    wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert [c.value for c in io.choices["bronze_layer"]][:-1] == ["bronze", "gold", "silver", "staging"]
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["include_schemas"] == ["gold"]
+
+
+def test_live_only_failed_scan_keeps_saved_settings_without_typed_prompts(tmp_path: Path, monkeypatch):
+    from coop_data_doc import cli
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"gold": {"schemas": ["gold"], "paths": []}},
+        include_schemas=["gold"],
+        ignore_schemas=["staging"],
+    )
+    monkeypatch.setattr(cli, "build_graph", boom)
+    io = ScriptedIO({"advanced": True})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert not LAYER_PROMPTS & set(io.asked) and "csv" not in io.asked
+    failed = [n for n in io.notices if "could not scan" in n]
+    assert len(failed) == 1 and "boom" in failed[0]
+    assert "typed prompts" not in failed[0]
+    assert "keeping the saved layer and schema settings" in failed[0]
+    assert config.layers["gold"].schemas == ["gold"]
+    assert (config.include_schemas, config.ignore_schemas) == (["gold"], ["staging"])
+
+
+def test_live_only_repo_not_on_disk_keeps_saved_settings(tmp_path: Path):
+    import shutil
+
+    config_path = make_live_only_estate(
+        tmp_path, layers={"gold": {"schemas": ["gold"], "paths": []}}, include_schemas=["gold"]
+    )
+    shutil.rmtree(tmp_path / "live_dev")
+    io = ScriptedIO({"advanced": True})
+    wizard.run_setup(config_path, io)  # live_dev not on disk: saved, not runnable
+    assert not LAYER_PROMPTS & set(io.asked)
+    assert not any("typed prompts" in n for n in io.notices)
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["layers"] == {"gold": {"schemas": ["gold"], "paths": []}}
+    assert saved["include_schemas"] == ["gold"]
+
+
+def test_rerun_keeps_a_saved_unlayered_schema_the_scan_no_longer_finds(tmp_path: Path):
+    # "archive" is included without a layer and is not in today's snapshot: it
+    # is offered checked in the no-layer list, so a default re-run keeps it.
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"bronze": {"schemas": ["bronze"], "paths": []}},
+        include_schemas=["bronze", "archive"],
+    )
+    io = ScriptedIO()
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    offered = {c.value: c.checked for c in io.choices["no_layer"]}
+    assert offered == {"gold": False, "silver": False, "staging": False, "archive": True}
+    assert config.include_schemas == ["bronze", "archive"]
+
+
+def test_live_only_empty_layer_selection_is_re_asked_over_jsonl(tmp_path: Path):
+    # Same as a local sql repo: an empty total selection re-asks the layers.
+    import io as _io
+    import json
+
+    config_path = make_live_only_estate(tmp_path)
+    empty_round = [("bronze_layer", []), ("silver_layer", []), ("gold_layer", []), ("no_layer", [])]
+    answers = [
+        ("project_name", ""),
+        ("local_sources", "none"),
+        ("output_dir", ""),
+        ("advanced", False),
+        *empty_round,
+        ("bronze_layer", ["bronze"]),
+        ("silver_layer", []),
+        ("gold_layer", []),
+        ("no_layer", []),
+    ]
+    stdin = _io.StringIO("".join(json.dumps({"id": i, "answer": a}) + "\n" for i, a in answers))
+    stdout = _io.StringIO()
+    config = wizard.run_setup(config_path, wizard_io.JsonlWizardIO(stdin, stdout))
+    assert config is not None
+    prompts = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    asked = [p["id"] for p in prompts if p.get("type") not in ("hello", "notice", "progress")]
+    assert asked == [i for i, _ in answers]
+    assert config.include_schemas == ["bronze"]
+
+
+def test_power_bi_only_on_disk_scan_asks_no_layer_questions(tmp_path: Path):
+    # A real scan of an on-disk Power BI repo finds no SQL schemas: no layer,
+    # drop or mapping questions; the saved layer settings are carried through.
+    write_pbi_model(tmp_path / "pbi-repo", "Sales", "v_sales", "dbo")
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="PBI",
+            repos={"powerbi": {"path": "./pbi-repo", "include": ["**/*.tmdl"], "exclude": []}},
+            mappings=[],
+            layers={"gold": {"schemas": ["mart"], "paths": []}},
+            include_schemas=["mart"],
+            ignore_schemas=["tmp"],
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            "advanced": True,
+            "Power BI_folders": lambda choices: [c.value for c in choices],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert any("Scanning your repos" in n for n in io.notices)  # the scan really ran
+    assert not any("could not scan" in n for n in io.notices)
+    assert not LAYER_PROMPTS & set(io.asked)
+    assert not {"csv", "keep_mappings", "add_mapping"} & set(io.asked)
+    assert config.layers["gold"].schemas == ["mart"]
+    assert (config.include_schemas, config.ignore_schemas) == (["mart"], ["tmp"])

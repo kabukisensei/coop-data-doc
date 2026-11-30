@@ -301,9 +301,9 @@ def _scan_estate(
     #35). The scan runs with no layer/ignore/include-schema rules — those are
     exactly what it feeds, and discovery must see EVERY schema, including ones
     the user is about to leave unchecked — and ``_autosuggest_mappings``
-    applies them to a copy once answered. Returns ``None`` when the repos
-    aren't on disk yet (or the scan fails), so callers fall back to the typed
-    prompts."""
+    applies them to a copy once answered. A Power BI repo or kept repo that
+    is not on disk yet is left out of the scan. Returns ``None`` when the local
+    sql repo isn't on disk yet, when nothing is, or when the scan fails."""
     import logging
 
     def on_disk(path: object) -> bool:
@@ -314,8 +314,11 @@ def _scan_estate(
     extra_repos = {
         key: repo for key, repo in sorted((extra_repos or {}).items()) if on_disk(repo.get("path"))
     }
-    paths = [path for path in (sql_path, pbi_path) if path is not None]
-    if not all(on_disk(path) for path in paths) or not (paths or extra_repos):
+    if sql_path is not None and not on_disk(sql_path):
+        return None  # local sql repo not cloned yet; callers use manual entry
+    if pbi_path is not None and not on_disk(pbi_path):
+        pbi_path = None  # not cloned yet: scan the other repos without it
+    if sql_path is None and pbi_path is None and not extra_repos:
         return None  # nothing to scan; callers use manual entry
 
     from coop_data_doc.cli import build_graph  # lazy: avoid the wizard<->cli cycle
@@ -341,7 +344,13 @@ def _scan_estate(
     try:
         parsed, _ = build_graph(config, progress=Progress(should_enable(quiet=False)))
     except Exception as exc:  # noqa: BLE001 — a failed dry-run degrades to typed prompts
-        io.notice(f"  note: could not scan the repos ({exc}); falling back to typed prompts")
+        # Without a local sql repo nothing is typed instead: the saved values stay.
+        then = (
+            "falling back to typed prompts"
+            if sql_path is not None
+            else "keeping the saved layer and schema settings"
+        )
+        io.notice(f"  note: could not scan the repos ({exc}); {then}")
         return None
     return parsed
 
@@ -374,7 +383,7 @@ def _autosuggest_mappings(
     io: WizardIO,
     base_dir: Path,
     project_name: str,
-    sql_path: str,
+    sql_path: str | None,
     pbi_path: str,
     sql_include: list[str],
     sql_exclude: list[str],
@@ -651,9 +660,18 @@ def _ask_layer_schemas(
             layer_schemas[layer] = chosen
             assigned = {schema.lower() for schema in chosen}
             remaining = [schema for schema in remaining if schema.lower() not in assigned]
-        # catch-all: document a schema without forcing a layer on it
+        # catch-all: document a schema without forcing a layer on it. A saved
+        # unlayered schema the scan no longer finds stays offered, checked, so
+        # a re-run round-trips it.
+        offered = {schema.lower() for schema in remaining}
+        offered |= {schema.lower() for layer in VALID_LAYERS for schema in layer_schemas[layer]}
+        saved_unlayered = [
+            schema
+            for schema in (existing.include_schemas if existing else [])
+            if schema.lower() not in layered_prior and schema.lower() not in offered
+        ]
         no_layer: list[str] = []
-        if remaining:
+        if remaining or saved_unlayered:
             choices = [
                 WizardChoice(
                     name,
@@ -662,6 +680,7 @@ def _ask_layer_schemas(
                 )
                 for name in remaining
             ]
+            choices += [WizardChoice(name, value=name, checked=True) for name in saved_unlayered]
             no_layer = io.checkbox(
                 "no_layer",
                 "Include WITHOUT a layer — schemas to document with automatic layer "
@@ -908,7 +927,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     )
 
     # --- medallion layers: assign by SCHEMA (the common case) ---
-    if sql_path is not None:
+    # Asked for a local SQL repo, and also when the scan found SQL schemas in a
+    # kept repo (a live source's snapshot folder) with no local SQL repo.
+    discovered_schemas = _sql_schemas(parsed)
+    ask_schemas = sql_path is not None or bool(discovered_schemas)
+    if ask_schemas:
         io.notice("\n── Medallion layers ──")
         io.notice(
             "  Check the schemas to document, layer by layer: a checked schema is both\n"
@@ -917,7 +940,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             "  with automatic layer detection. In a Fabric/SQL warehouse the schema IS\n"
             "  the folder, so schemas alone are all you need."
         )
-        layer_schemas, include_schemas = _ask_layer_schemas(io, existing, _sql_schemas(parsed))
+        layer_schemas, include_schemas = _ask_layer_schemas(io, existing, discovered_schemas)
     else:
         layer_schemas = {
             layer: list(existing.layers[layer].schemas)
@@ -964,7 +987,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         if schemas or paths:
             layers[layer] = {"schemas": schemas, "paths": paths}
 
-    if sql_path is not None and advanced:
+    if ask_schemas and advanced:
         io.notice("\n── Schemas to drop ──")
         io.notice(
             "  Only the schemas checked above are documented, so most estates need nothing\n"
@@ -1028,9 +1051,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     mappings: list[tuple[str, str]] = []
     if existing is not None and existing.schema_mappings:
         mappings = [(m.schema_name, m.model) for m in existing.schema_mappings]
-    if sql_path is not None and pbi_path is not None:
+    # The SQL side is a local sql repo or a scanned live snapshot (ask_schemas).
+    map_schemas = ask_schemas and pbi_path is not None
+    if map_schemas:
         io.notice("\n── Power BI: connecting tables to their SQL sources ──")
-    if sql_path is not None and pbi_path is not None and existing is not None and existing.schema_mappings:
+    if map_schemas and existing is not None and existing.schema_mappings:
         current = ", ".join(f"{m.schema_name} → {m.model}" for m in existing.schema_mappings)
         keep = io.confirm(
             "keep_mappings",
@@ -1044,7 +1069,8 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     # the schema mappings that are actually needed (confirm, don't type).
     # Falls back to manual entry when the repos aren't cloned yet.
     auto = None
-    if sql_path is not None and pbi_path is not None:
+    pbi_on_disk = pbi_path is not None and (base_dir / Path(pbi_path).expanduser()).resolve().is_dir()
+    if map_schemas and pbi_path is not None and pbi_on_disk:
         auto = _autosuggest_mappings(
             io=io,
             base_dir=base_dir,
@@ -1065,7 +1091,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         )
     if auto is not None:
         mappings = auto
-    elif sql_path is not None and pbi_path is not None:
+    elif map_schemas:
         while io.confirm(
             "add_mapping",
             "Add a view-schema → semantic-model mapping?",
