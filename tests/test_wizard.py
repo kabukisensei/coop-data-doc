@@ -1634,3 +1634,25 @@ def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
         "gold": ["gold"],
     }
     assert config.include_schemas == ["bronze", "gold"]
+
+
+# --- round 2: live SQL + local Power BI, scans, notices, saved schemas ---
+
+PBI_PATH_ID = "Power BI repo path — the folder with your semantic models and reports_path"
+
+
+def test_live_repo_on_disk_is_scanned_when_power_bi_repo_is_not_cloned(tmp_path: Path):
+    config_path = make_live_only_estate(tmp_path)
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            PBI_PATH_ID: "./pbi-repo",
+            "gold_layer": ["gold"],
+            "add_mapping": False,
+        }
+    )
+    wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert [c.value for c in io.choices["bronze_layer"]][:-1] == ["bronze", "gold", "silver", "staging"]
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["include_schemas"] == ["gold"]

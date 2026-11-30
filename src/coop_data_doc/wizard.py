@@ -301,9 +301,9 @@ def _scan_estate(
     #35). The scan runs with no layer/ignore/include-schema rules — those are
     exactly what it feeds, and discovery must see EVERY schema, including ones
     the user is about to leave unchecked — and ``_autosuggest_mappings``
-    applies them to a copy once answered. Returns ``None`` when the repos
-    aren't on disk yet (or the scan fails), so callers fall back to the typed
-    prompts."""
+    applies them to a copy once answered. A Power BI repo or kept repo that
+    is not on disk yet is left out of the scan. Returns ``None`` when the local
+    sql repo isn't on disk yet, when nothing is, or when the scan fails."""
     import logging
 
     def on_disk(path: object) -> bool:
@@ -314,8 +314,11 @@ def _scan_estate(
     extra_repos = {
         key: repo for key, repo in sorted((extra_repos or {}).items()) if on_disk(repo.get("path"))
     }
-    paths = [path for path in (sql_path, pbi_path) if path is not None]
-    if not all(on_disk(path) for path in paths) or not (paths or extra_repos):
+    if sql_path is not None and not on_disk(sql_path):
+        return None  # local sql repo not cloned yet; callers use manual entry
+    if pbi_path is not None and not on_disk(pbi_path):
+        pbi_path = None  # not cloned yet: scan the other repos without it
+    if sql_path is None and pbi_path is None and not extra_repos:
         return None  # nothing to scan; callers use manual entry
 
     from coop_data_doc.cli import build_graph  # lazy: avoid the wizard<->cli cycle
@@ -1048,7 +1051,8 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     # the schema mappings that are actually needed (confirm, don't type).
     # Falls back to manual entry when the repos aren't cloned yet.
     auto = None
-    if sql_path is not None and pbi_path is not None:
+    pbi_on_disk = pbi_path is not None and (base_dir / Path(pbi_path).expanduser()).resolve().is_dir()
+    if sql_path is not None and pbi_path is not None and pbi_on_disk:
         auto = _autosuggest_mappings(
             io=io,
             base_dir=base_dir,
