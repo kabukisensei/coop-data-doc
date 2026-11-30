@@ -377,7 +377,7 @@ def _autosuggest_mappings(
     io: WizardIO,
     base_dir: Path,
     project_name: str,
-    sql_path: str,
+    sql_path: str | None,
     pbi_path: str,
     sql_include: list[str],
     sql_exclude: list[str],
@@ -1035,9 +1035,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     mappings: list[tuple[str, str]] = []
     if existing is not None and existing.schema_mappings:
         mappings = [(m.schema_name, m.model) for m in existing.schema_mappings]
-    if sql_path is not None and pbi_path is not None:
+    # The SQL side is a local sql repo or a scanned live snapshot (ask_schemas).
+    map_schemas = ask_schemas and pbi_path is not None
+    if map_schemas:
         io.notice("\n── Power BI: connecting tables to their SQL sources ──")
-    if sql_path is not None and pbi_path is not None and existing is not None and existing.schema_mappings:
+    if map_schemas and existing is not None and existing.schema_mappings:
         current = ", ".join(f"{m.schema_name} → {m.model}" for m in existing.schema_mappings)
         keep = io.confirm(
             "keep_mappings",
@@ -1052,7 +1054,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     # Falls back to manual entry when the repos aren't cloned yet.
     auto = None
     pbi_on_disk = pbi_path is not None and (base_dir / Path(pbi_path).expanduser()).resolve().is_dir()
-    if sql_path is not None and pbi_path is not None and pbi_on_disk:
+    if map_schemas and pbi_path is not None and pbi_on_disk:
         auto = _autosuggest_mappings(
             io=io,
             base_dir=base_dir,
@@ -1073,7 +1075,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         )
     if auto is not None:
         mappings = auto
-    elif sql_path is not None and pbi_path is not None:
+    elif map_schemas:
         while io.confirm(
             "add_mapping",
             "Add a view-schema → semantic-model mapping?",

@@ -1641,6 +1641,126 @@ def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
 PBI_PATH_ID = "Power BI repo path — the folder with your semantic models and reports_path"
 
 
+def write_pbi_model(pbi: Path, model: str, table: str, schema: str) -> None:
+    """A minimal TMDL model whose one table reads ``schema.table`` over M."""
+    defn = pbi / f"{model}.SemanticModel" / "definition"
+    (defn / "tables").mkdir(parents=True)
+    (defn / "model.tmdl").write_text("model Model\n\tculture: en-US\n", encoding="utf-8")
+    (defn / "tables" / f"{table}.tmdl").write_text(
+        f"table {table}\n"
+        "\tcolumn id\n"
+        "\t\tdataType: int64\n"
+        f"\tpartition {table} = m\n"
+        "\t\tmode: import\n"
+        "\t\tsource =\n"
+        "\t\t\t\tlet\n"
+        '\t\t\t\t    Source = Sql.Database("srv", "wh"),\n'
+        f'\t\t\t\t    d = Source{{[Schema="{schema}",Item="{table}"]}}[Data]\n'
+        "\t\t\t\tin\n"
+        "\t\t\t\t    d\n",
+        encoding="utf-8",
+    )
+
+
+def make_live_sql_with_local_pbi(tmp_path: Path) -> Path:
+    """Live snapshot SQL + a local on-disk Power BI repo. The models read their
+    views from schema ``dbo``, where nothing lives, so each needs a mapping:
+    Sales's view is in a COMMON schema, Finance's in a schema named like the
+    model, and Ops's view name exists in two schemas (a pick, or typed)."""
+    config_path = make_live_only_estate(tmp_path)
+    views = tmp_path / "live_dev" / "Views"
+    for schema, name in (
+        ("common", "v_sales"),
+        ("finance", "v_budget"),
+        ("common", "v_status"),
+        ("ops", "v_status"),
+    ):
+        (views / f"{schema}.{name}.sql").write_text(
+            f"CREATE VIEW {schema}.{name} AS SELECT 1 AS id;\n", encoding="utf-8"
+        )
+    pbi = tmp_path / "pbi-repo"
+    write_pbi_model(pbi, "Sales", "v_sales", "dbo")
+    write_pbi_model(pbi, "Finance", "v_budget", "dbo")
+    write_pbi_model(pbi, "Ops", "v_status", "dbo")
+    return config_path
+
+
+def live_pbi_answers(**extra) -> dict:
+    answers = {
+        "local_sources": "powerbi",
+        PBI_PATH_ID: "./pbi-repo",
+        "Power BI_folders": lambda choices: [c.value for c in choices],
+        "bronze_layer": [],
+        "silver_layer": [],
+        "gold_layer": ["common", "finance", "ops"],
+        "no_layer": [],
+    }
+    answers.update(extra)
+    return answers
+
+
+def test_live_sql_with_local_power_bi_proposes_common_and_model_named_schemas(tmp_path: Path):
+    # Power BI models taking their views from a common schema, or from a schema
+    # matching the model's own name, get a "map X -> schema" proposal when the
+    # SQL comes from a live snapshot; "Type a schema name myself" still works.
+    config_path = make_live_sql_with_local_pbi(tmp_path)
+    io = ScriptedIO(live_pbi_answers(map_Ops="__manual__", manual_schema="ops"))
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert "map_Sales_to_common" in io.asked
+    assert "map_Finance_to_finance" in io.asked
+    assert "map_Ops" in io.asked and "manual_schema" in io.asked
+    assert "add_mapping" not in io.asked  # proposed from the scan, nothing typed blind
+    assert sorted((m.schema_name, m.model) for m in config.schema_mappings) == [
+        ("common", "Sales"),
+        ("finance", "Finance"),
+        ("ops", "Ops"),
+    ]
+    assert sorted(config.repos) == ["live_dev", "powerbi"]
+
+    # a re-run keeps the saved mappings (keep_mappings) and proposes nothing new
+    again = ScriptedIO()  # every prefilled default
+    rerun = wizard.run_setup(config_path, again)
+    assert rerun is not None
+    assert "keep_mappings" in again.asked
+    assert not [i for i in again.asked if i.startswith("map_")]
+    assert sorted((m.schema_name, m.model) for m in rerun.schema_mappings) == [
+        ("common", "Sales"),
+        ("finance", "Finance"),
+        ("ops", "Ops"),
+    ]
+
+
+def test_live_sql_with_uncloned_power_bi_falls_back_to_typed_mappings(tmp_path: Path):
+    # Power BI repo configured but not on disk: no proposal is possible, so the
+    # manual view-schema -> model prompt is asked (and its answer written).
+    config_path = make_live_only_estate(tmp_path)
+    answers = iter([True, False])
+    io = ScriptedIO(
+        {
+            "local_sources": "powerbi",
+            PBI_PATH_ID: "./pbi-repo",
+            "gold_layer": ["gold"],
+            "mapping_schema": "gold",
+            "mapping_model": "Sales",
+        }
+    )
+    real_confirm = io.confirm
+
+    def confirm(prompt_id, message, default=False):
+        if prompt_id == "add_mapping":
+            io.asked.append(prompt_id)
+            return next(answers)
+        return real_confirm(prompt_id, message, default)
+
+    io.confirm = confirm
+    wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+    assert io.asked.count("add_mapping") == 2
+    assert not [i for i in io.asked if i.startswith("map_")]
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["schema_mappings"] == [{"schema": "gold", "model": "Sales"}]
+
+
 def test_live_repo_on_disk_is_scanned_when_power_bi_repo_is_not_cloned(tmp_path: Path):
     config_path = make_live_only_estate(tmp_path)
     io = ScriptedIO(
