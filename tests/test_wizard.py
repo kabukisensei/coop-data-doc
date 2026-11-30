@@ -1562,3 +1562,75 @@ def test_discovery_mode_power_bi_only_asks_no_layer_questions(tmp_path: Path):
         assert saved["layers"] == {"gold": {"schemas": ["mart"], "paths": []}}
         assert saved["include_schemas"] == ["mart"]
         assert saved["ignore_schemas"] == ["tmp"]
+
+
+def test_live_only_rerun_with_defaults_round_trips_the_config(tmp_path: Path):
+    (tmp_path / "Dependencies.json").write_text('{"version": 1, "dependencies": []}\n', encoding="utf-8")
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"bronze": {"schemas": ["bronze"], "paths": []}, "gold": {"schemas": ["gold"], "paths": []}},
+        include_schemas=["bronze", "gold", "silver"],  # silver: included without a layer
+        ignore_schemas=["staging"],
+        coverage={"live_dev": {"state": "partial", "scope": "dev database"}},
+        catalog_dependencies=["./Dependencies.json"],
+        mappings=[("gold", "Sales Model")],
+    )
+    # The first save normalizes the hand-written file (default branding, auth);
+    # every saved setting a re-run is about must come through it unchanged.
+    io = ScriptedIO()
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "gold", "silver"]
+    assert config.ignore_schemas == ["staging"]
+    assert sorted(config.repos) == ["live_dev"]
+    assert config.repos["live_dev"].path == "./live_dev"
+    assert sorted(config.live_sources) == ["dev"]
+    assert config.live_sources["dev"].database == "devdb"
+    assert config.coverage["live_dev"].state == "partial"
+    assert config.catalog_dependencies == ["./Dependencies.json"]
+    assert [(m.schema_name, m.model) for m in config.schema_mappings] == [("gold", "Sales Model")]
+    # ...and answering every prefilled default again writes the same YAML, byte for byte
+    before = config_path.read_text(encoding="utf-8")
+    for advanced in (False, True):
+        io = ScriptedIO({"advanced": advanced})
+        wizard.run_setup(config_path, io)
+        assert LAYER_PROMPTS <= set(io.asked)
+        assert ("csv" in io.asked) is advanced  # schemas to drop: advanced only
+        after = config_path.read_text(encoding="utf-8")
+        assert yaml.safe_load(after) == yaml.safe_load(before)
+        assert after == before
+
+
+def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
+    # `setup --transport jsonl` drives the same run_setup through JsonlWizardIO.
+    import io as _io
+    import json
+
+    config_path = make_live_only_estate(tmp_path)
+    answers = [
+        ("project_name", ""),
+        ("local_sources", "none"),
+        ("output_dir", ""),
+        ("advanced", False),
+        ("bronze_layer", ["bronze"]),
+        ("silver_layer", []),
+        ("gold_layer", ["gold"]),
+        ("no_layer", []),
+    ]
+    stdin = _io.StringIO("".join(json.dumps({"id": i, "answer": a}) + "\n" for i, a in answers))
+    stdout = _io.StringIO()
+    config = wizard.run_setup(config_path, wizard_io.JsonlWizardIO(stdin, stdout))
+    assert config is not None
+    prompts = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    asked = [p["id"] for p in prompts if p.get("type") not in ("hello", "notice", "progress")]
+    assert asked == [i for i, _ in answers]
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "gold"]
