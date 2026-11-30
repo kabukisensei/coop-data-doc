@@ -908,7 +908,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     )
 
     # --- medallion layers: assign by SCHEMA (the common case) ---
-    if sql_path is not None:
+    # Asked for a local SQL repo, and also when the scan found SQL schemas in a
+    # kept repo (a live source's snapshot folder) with no local SQL repo.
+    discovered_schemas = _sql_schemas(parsed)
+    ask_schemas = sql_path is not None or bool(discovered_schemas)
+    if ask_schemas:
         io.notice("\n── Medallion layers ──")
         io.notice(
             "  Check the schemas to document, layer by layer: a checked schema is both\n"
@@ -917,7 +921,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             "  with automatic layer detection. In a Fabric/SQL warehouse the schema IS\n"
             "  the folder, so schemas alone are all you need."
         )
-        layer_schemas, include_schemas = _ask_layer_schemas(io, existing, _sql_schemas(parsed))
+        layer_schemas, include_schemas = _ask_layer_schemas(io, existing, discovered_schemas)
     else:
         layer_schemas = {
             layer: list(existing.layers[layer].schemas)
@@ -964,7 +968,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         if schemas or paths:
             layers[layer] = {"schemas": schemas, "paths": paths}
 
-    if sql_path is not None and advanced:
+    if ask_schemas and advanced:
         io.notice("\n── Schemas to drop ──")
         io.notice(
             "  Only the schemas checked above are documented, so most estates need nothing\n"

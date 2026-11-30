@@ -1401,3 +1401,164 @@ def test_wizard_keeps_rare_settings_behind_one_question(tmp_path: Path, monkeypa
         "#112233",
         "#445566",
     )
+
+
+# --- live-source-only estates: the layer step is asked from the scanned snapshot ---
+
+
+class ScriptedIO(wizard_io.WizardIO):
+    """WizardIO that answers by prompt id and records every id asked.
+
+    ``answers`` maps a prompt id to a value, or (for checkboxes) to a callable
+    taking the offered choices. Anything unscripted takes the prompt's default;
+    an unscripted checkbox keeps what is pre-checked (pressing Enter)."""
+
+    def __init__(self, answers: dict | None = None):
+        self.answers = answers or {}
+        self.asked: list[str] = []
+        self.choices: dict[str, list] = {}
+
+    def _get(self, prompt_id, default):
+        self.asked.append(prompt_id)
+        return self.answers.get(prompt_id, default)
+
+    def text(self, prompt_id, message, default=""):
+        return self._get(prompt_id, default)
+
+    def path(self, prompt_id, message, default=""):
+        return self._get(prompt_id, default)
+
+    def confirm(self, prompt_id, message, default=False):
+        # "doesn't exist (yet). Use it anyway?" -> yes, unless scripted
+        return self._get(prompt_id, True if prompt_id.endswith("_missing") else default)
+
+    def select(self, prompt_id, message, choices, default=None):
+        return self._get(prompt_id, default or choices[0].value)
+
+    def checkbox(self, prompt_id, message, choices):
+        self.choices[prompt_id] = list(choices)
+        answer = self._get(prompt_id, None)
+        if callable(answer):
+            return answer(choices)
+        if answer is None:
+            return [c.value for c in choices if getattr(c, "checked", False)]
+        return answer
+
+    def notice(self, message):
+        pass
+
+
+LAYER_PROMPTS = {"bronze_layer", "silver_layer", "gold_layer", "no_layer"}
+
+
+def make_live_only_estate(tmp_path: Path, **overrides) -> Path:
+    """A config whose only repo is a live source's snapshot folder (no `sql`
+    or `powerbi` repo), with SQL in four schemas, as `snapshot` writes it."""
+    live = tmp_path / "live_dev"
+    (live / "Tables").mkdir(parents=True)
+    (live / "Views").mkdir()
+    (live / "Tables" / "bronze.orders.sql").write_text(
+        "CREATE TABLE bronze.orders (id INT);\n", encoding="utf-8"
+    )
+    (live / "Tables" / "silver.orders.sql").write_text(
+        "CREATE TABLE silver.orders (id INT);\n", encoding="utf-8"
+    )
+    (live / "Tables" / "staging.tmp.sql").write_text("CREATE TABLE staging.tmp (id INT);\n", encoding="utf-8")
+    (live / "Views" / "gold.v_orders.sql").write_text(
+        "CREATE VIEW gold.v_orders AS SELECT id FROM silver.orders;\n", encoding="utf-8"
+    )
+    values = {
+        "project_name": "Live Estate",
+        "repos": {"live_dev": {"path": "./live_dev", "include": ["**/*.sql"], "exclude": []}},
+        "mappings": [],
+        "layers": {},
+        "output_dir": "./docs",
+        "site_dir": "./site",
+        "live_sources": {
+            "dev": {"server": "host.example", "database": "devdb", "repo": "live_dev", "environment": "dev"}
+        },
+    }
+    values.update(overrides)
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(render_config_yaml(**values), encoding="utf-8", newline="\n")
+    return config_path
+
+
+def test_live_only_config_asks_layers_from_the_snapshot(tmp_path: Path):
+    # The live repo is scanned; with no local sql repo the layer checkboxes are
+    # still asked and offer the live schemas. Checked schemas are layered and
+    # included; an unchecked one (staging) is left out.
+    config_path = make_live_only_estate(tmp_path)
+    io = ScriptedIO(
+        {
+            "bronze_layer": ["bronze"],
+            "silver_layer": ["silver"],
+            "gold_layer": ["gold"],
+            "no_layer": [],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert LAYER_PROMPTS <= set(io.asked)
+    assert "local_sources" in io.asked and "sql_repo" not in io.asked
+    bronze_values = [c.value for c in io.choices["bronze_layer"]]
+    assert bronze_values == ["bronze", "gold", "silver", "staging", "__manual__"]
+    assert [c.value for c in io.choices["no_layer"]] == ["staging"]
+    assert {layer: rule.schemas for layer, rule in config.layers.items()} == {
+        "bronze": ["bronze"],
+        "silver": ["silver"],
+        "gold": ["gold"],
+    }
+    assert config.include_schemas == ["bronze", "silver", "gold"]  # staging unchecked -> out
+    assert sorted(config.repos) == ["live_dev"]
+    assert sorted(config.live_sources) == ["dev"]
+
+    # a re-run pre-checks what was saved
+    again = ScriptedIO()
+    rerun = wizard.run_setup(config_path, again)
+    assert rerun is not None
+    for layer in ("bronze", "silver", "gold"):
+        checked = [c.value for c in again.choices[f"{layer}_layer"] if c.checked]
+        assert checked == [layer]
+    assert [c.value for c in again.choices["no_layer"] if c.checked] == []
+    assert rerun.include_schemas == ["bronze", "silver", "gold"]
+
+
+def test_live_only_config_advanced_asks_schemas_to_drop(tmp_path: Path):
+    config_path = make_live_only_estate(tmp_path)
+    # "csv" is the id of the comma-separated "Schemas to DROP" prompt
+    io = ScriptedIO({"advanced": True, "gold_layer": ["gold", "staging"], "csv": "staging"})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert io.asked.count("csv") == 1
+    assert config.ignore_schemas == ["staging"]
+    assert config.include_schemas == ["gold", "staging"]
+    # the folder-layer step stays tied to a local sql repo
+    assert "layer_paths" not in io.asked
+
+
+def test_discovery_mode_power_bi_only_asks_no_layer_questions(tmp_path: Path):
+    # Nothing on disk to scan, Power BI only: unchanged, no layer questions,
+    # the saved layer settings are carried through.
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="PBI",
+            repos={"powerbi": {"path": "./pbi-repo", "include": ["**/*.tmdl"], "exclude": []}},
+            mappings=[],
+            layers={"gold": {"schemas": ["mart"], "paths": []}},
+            include_schemas=["mart"],
+            ignore_schemas=["tmp"],
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    for mode in ("powerbi", "none"):
+        io = ScriptedIO({"local_sources": mode, "advanced": True})
+        wizard.run_setup(config_path, io)  # pbi-repo not on disk: saved, not runnable
+        assert not LAYER_PROMPTS & set(io.asked)
+        assert not any(i.endswith("_layer") for i in io.asked)
+        saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert saved["layers"] == {"gold": {"schemas": ["mart"], "paths": []}}
+        assert saved["include_schemas"] == ["mart"]
+        assert saved["ignore_schemas"] == ["tmp"]
