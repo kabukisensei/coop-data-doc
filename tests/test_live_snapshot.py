@@ -371,6 +371,79 @@ def test_if_older_than_skips_a_fresh_snapshot_without_connecting(tmp_path: Path)
     assert not stale.skipped and stale.taken_at == "2026-12-01T06:01:00Z"
 
 
+def _repoint(config_path: Path, **fields: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    for key, value in fields.items():
+        before = {
+            "database": "    database: Dev Warehouse\n",
+            "server": "    server: example.datawarehouse.fabric.microsoft.com\n",
+        }[key]
+        assert before in text
+        text = text.replace(before, f"    {key}: {value}\n")
+    config_path.write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("field", ["database", "server"])
+def test_a_repointed_source_is_read_even_when_its_folder_is_fresh(tmp_path: Path, field: str):
+    """The folder's age says nothing about a database it was never read from (#126)."""
+    config_path = workspace(tmp_path)
+    take(config_path)
+    folder = tmp_path / "live" / "warehouse"
+    assert live.read_manifest(folder)["database"] == "Dev Warehouse"
+    _repoint(config_path, **{field: "replacement.example"})
+
+    conn = FakeConnection()
+    result = take(config_path, conn, now=NOW + timedelta(hours=1), if_older_than=7)
+    assert not result.skipped and conn.executed, "the replacement was read"
+    manifest = live.read_manifest(folder)
+    assert manifest[field] == "replacement.example" and manifest["taken_at"] == "2026-11-24T07:00:00Z"
+    # The same target again, within the window: fresh, no connection.
+    again = take(config_path, now=NOW + timedelta(hours=2), if_older_than=7)
+    assert again.skipped and again.taken_at == "2026-11-24T07:00:00Z"
+
+
+def test_a_manifest_without_server_and_database_is_never_fresh(tmp_path: Path):
+    config_path = workspace(tmp_path)
+    take(config_path)
+    path = tmp_path / "live" / "warehouse" / ".coop-data-doc-snapshot.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    del manifest["server"], manifest["database"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = take(config_path, now=NOW + timedelta(hours=1), if_older_than=7)
+    assert (
+        not result.skipped
+        and live.read_manifest(tmp_path / "live" / "warehouse")["database"] == "Dev Warehouse"
+    )
+
+
+def test_the_docs_show_no_read_date_for_a_repointed_source_until_it_is_read(tmp_path: Path):
+    config_path = workspace(tmp_path)
+    take(config_path)
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    assert "read from the dev database on 2026-11-24" in (tmp_path / "data-docs" / "index.md").read_text(
+        encoding="utf-8"
+    )
+    _repoint(config_path, database="Replacement Warehouse")
+    # A refresh that fails leaves the previous snapshot, which is not of this database.
+    broken = FakeConnection()
+    broken.tables["objects"] = RuntimeError("login timeout")
+    with pytest.raises(live.LiveError, match="login timeout"):
+        take(config_path, broken, now=NOW + timedelta(hours=1))
+    assert live.read_manifest(tmp_path / "live" / "warehouse")["database"] == "Dev Warehouse"
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    graph = json.loads((tmp_path / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    assert "live_snapshot" not in graph["coverage"]["sources"]["warehouse"]
+    assert "read from the dev database" not in (tmp_path / "data-docs" / "index.md").read_text(
+        encoding="utf-8"
+    )
+    # Once the replacement is read, its day shows.
+    take(config_path, now=NOW + timedelta(days=1))
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    assert "read from the dev database on 2026-11-25" in (tmp_path / "data-docs" / "index.md").read_text(
+        encoding="utf-8"
+    )
+
+
 def test_an_interrupted_snapshot_is_retried_not_trusted(tmp_path: Path, monkeypatch):
     config_path = workspace(tmp_path)
     take(config_path)

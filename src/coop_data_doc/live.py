@@ -46,6 +46,7 @@ from typing import Any
 from coop_data_doc import __version__
 from coop_data_doc.atomic import atomic_write_text
 from coop_data_doc.config import Config, LiveSource
+from coop_data_doc.coverage import snapshot_is_of
 
 MANIFEST = ".coop-data-doc-snapshot.json"
 DEPENDENCIES_FILE = "Dependencies.json"
@@ -727,9 +728,16 @@ def snapshot_source(
     folder = config.repo_root(source.repo)
     moment = now or datetime.now(timezone.utc)
     if if_older_than is not None:
+        # Fresh only when the folder's snapshot is of this server and database: a
+        # source repointed at another database keeps its folder, and that folder's
+        # age says nothing about the new target (never skip a read it has not had).
+        manifest = read_manifest(folder) or {}
         age = age_days(folder, moment)
-        if age is not None and 0 <= age < if_older_than:
-            manifest = read_manifest(folder) or {}
+        if (
+            age is not None
+            and 0 <= age < if_older_than
+            and snapshot_is_of(manifest, source.server, source.database)
+        ):
             return SnapshotResult(
                 source=name, path=str(folder), skipped=True, taken_at=manifest.get("taken_at")
             )
