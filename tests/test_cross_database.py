@@ -339,3 +339,32 @@ def test_the_fold_does_not_write_itself_into_the_parse_cache(tmp_path: Path, fir
         "customer_id": ["coop_dev_lh.dbo.customers.customer_id"]
     }
     assert warm == cold
+
+
+def test_the_fold_renames_only_the_folded_object_not_longer_names_that_start_with_it(tmp_path: Path):
+    """`coop_dev_lh.dbo.[customers.v2]` and the four-part `coop_dev_lh.dbo.customers.orders`
+    start with the folded name `coop_dev_lh.dbo.customers.` but are other objects: they keep
+    their placeholders, and their column sources must keep pointing at them."""
+    config = estate(
+        tmp_path,
+        {
+            "live/lakehouse/Tables/dbo.customers.sql": LH_TABLE,
+            "live/warehouse/Views/dbo.v_customers.sql": WH_VIEW_DBO,
+            "live/warehouse/Views/dbo.v_dotted.sql": (
+                "CREATE VIEW dbo.v_dotted AS SELECT id FROM coop_dev_lh.dbo.[customers.v2];\n"
+            ),
+            "live/warehouse/Views/dbo.v_four.sql": (
+                "CREATE VIEW dbo.v_four AS SELECT id FROM coop_dev_lh.dbo.customers.orders;\n"
+            ),
+        },
+    )
+    graph, ids, _flows, _warnings = build(config)
+    assert graph.nodes[ids[("dbo", "v_customers")]].metadata["column_lineage"] == {
+        "customer_id": ["dbo.customers.customer_id"]
+    }
+    assert graph.nodes[ids[("dbo", "v_dotted")]].metadata["column_lineage"] == {
+        "id": ["coop_dev_lh.dbo.customers.v2.id"]
+    }
+    assert graph.nodes[ids[("dbo", "v_four")]].metadata["column_lineage"] == {
+        "id": ["coop_dev_lh.dbo.customers.orders.id"]
+    }

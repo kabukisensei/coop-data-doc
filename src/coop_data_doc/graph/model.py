@@ -279,8 +279,8 @@ class LineageGraph(BaseModel):
         ``old_name.column`` in any ``column_lineage`` or ``dml_column_lineage``
         mapping is rewritten to ``new_name.column``, so a column trace reaches the
         node under its new name rather than an "unresolved node" (#125). The old
-        name is matched case-insensitively as a whole prefix; nothing else in the
-        source strings changes."""
+        name must be the whole object part (everything before the last dot),
+        compared case-insensitively; nothing else in the source strings changes."""
         prefix = (
             old_name.lower() + "." if old_name and new_name and old_name.lower() != new_name.lower() else ""
         )
@@ -288,9 +288,14 @@ class LineageGraph(BaseModel):
         def renamed(sources: list[str]) -> list[str]:
             if not prefix:
                 return sources
-            return sorted(
-                {new_name + s[len(prefix) - 1 :] if s.lower().startswith(prefix) else s for s in sources}
-            )
+            # A source is ``<object>.<column>`` and the column never holds a dot, so
+            # compare the whole object part: ``old.[x.y].col`` or a four-part
+            # ``old.table.col`` starts with ``old.`` but names another object.
+            out = set()
+            for s in sources:
+                obj, dot, col = s.rpartition(".")
+                out.add(f"{new_name}.{col}" if dot and obj.lower() + "." == prefix else s)
+            return sorted(out)
 
         for other in self.nodes.values():
             dml = other.metadata.get("dml_column_lineage")
