@@ -1417,6 +1417,7 @@ class ScriptedIO(wizard_io.WizardIO):
         self.answers = answers or {}
         self.asked: list[str] = []
         self.choices: dict[str, list] = {}
+        self.notices: list[str] = []
 
     def _get(self, prompt_id, default):
         self.asked.append(prompt_id)
@@ -1445,7 +1446,7 @@ class ScriptedIO(wizard_io.WizardIO):
         return answer
 
     def notice(self, message):
-        pass
+        self.notices.append(message)
 
 
 LAYER_PROMPTS = {"bronze_layer", "silver_layer", "gold_layer", "no_layer"}
@@ -1775,4 +1776,45 @@ def test_live_repo_on_disk_is_scanned_when_power_bi_repo_is_not_cloned(tmp_path:
     assert LAYER_PROMPTS <= set(io.asked)
     assert [c.value for c in io.choices["bronze_layer"]][:-1] == ["bronze", "gold", "silver", "staging"]
     saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["include_schemas"] == ["gold"]
+
+
+def test_live_only_failed_scan_keeps_saved_settings_without_typed_prompts(tmp_path: Path, monkeypatch):
+    from coop_data_doc import cli
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    config_path = make_live_only_estate(
+        tmp_path,
+        layers={"gold": {"schemas": ["gold"], "paths": []}},
+        include_schemas=["gold"],
+        ignore_schemas=["staging"],
+    )
+    monkeypatch.setattr(cli, "build_graph", boom)
+    io = ScriptedIO({"advanced": True})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None
+    assert not LAYER_PROMPTS & set(io.asked) and "csv" not in io.asked
+    failed = [n for n in io.notices if "could not scan" in n]
+    assert len(failed) == 1 and "boom" in failed[0]
+    assert "typed prompts" not in failed[0]
+    assert "keeping the saved layer and schema settings" in failed[0]
+    assert config.layers["gold"].schemas == ["gold"]
+    assert (config.include_schemas, config.ignore_schemas) == (["gold"], ["staging"])
+
+
+def test_live_only_repo_not_on_disk_keeps_saved_settings(tmp_path: Path):
+    import shutil
+
+    config_path = make_live_only_estate(
+        tmp_path, layers={"gold": {"schemas": ["gold"], "paths": []}}, include_schemas=["gold"]
+    )
+    shutil.rmtree(tmp_path / "live_dev")
+    io = ScriptedIO({"advanced": True})
+    wizard.run_setup(config_path, io)  # live_dev not on disk: saved, not runnable
+    assert not LAYER_PROMPTS & set(io.asked)
+    assert not any("typed prompts" in n for n in io.notices)
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["layers"] == {"gold": {"schemas": ["gold"], "paths": []}}
     assert saved["include_schemas"] == ["gold"]

@@ -344,7 +344,13 @@ def _scan_estate(
     try:
         parsed, _ = build_graph(config, progress=Progress(should_enable(quiet=False)))
     except Exception as exc:  # noqa: BLE001 — a failed dry-run degrades to typed prompts
-        io.notice(f"  note: could not scan the repos ({exc}); falling back to typed prompts")
+        # Without a local sql repo nothing is typed instead: the saved values stay.
+        then = (
+            "falling back to typed prompts"
+            if sql_path is not None
+            else "keeping the saved layer and schema settings"
+        )
+        io.notice(f"  note: could not scan the repos ({exc}); {then}")
         return None
     return parsed
 
