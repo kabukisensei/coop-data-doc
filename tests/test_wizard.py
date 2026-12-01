@@ -1417,6 +1417,7 @@ class ScriptedIO(wizard_io.WizardIO):
         self.answers = answers or {}
         self.asked: list[str] = []
         self.choices: dict[str, list] = {}
+        self.choices_for_select: dict[str, list] = {}
         self.notices: list[str] = []
 
     def _get(self, prompt_id, default):
@@ -1434,6 +1435,7 @@ class ScriptedIO(wizard_io.WizardIO):
         return self._get(prompt_id, True if prompt_id.endswith("_missing") else default)
 
     def select(self, prompt_id, message, choices, default=None):
+        self.choices_for_select[prompt_id] = list(choices)
         return self._get(prompt_id, default or choices[0].value)
 
     def checkbox(self, prompt_id, message, choices):
@@ -1898,3 +1900,87 @@ def test_power_bi_only_on_disk_scan_asks_no_layer_questions(tmp_path: Path):
     assert not {"csv", "keep_mappings", "add_mapping"} & set(io.asked)
     assert config.layers["gold"].schemas == ["mart"]
     assert (config.include_schemas, config.ignore_schemas) == (["mart"], ["tmp"])
+
+
+def make_sql_live_snapshot_estate(tmp_path: Path) -> Path:
+    """The estate coop sets up for a live dev warehouse: the live source's snapshot
+    folder IS the `sql` repo, beside a `powerbi` repo."""
+    (tmp_path / "sql" / "Views").mkdir(parents=True)
+    (tmp_path / "sql" / "Views" / "gold.v_orders.sql").write_text(
+        "CREATE VIEW gold.v_orders AS SELECT 1 AS id;\n", encoding="utf-8"
+    )
+    (tmp_path / "pbi").mkdir()
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="Live Sql",
+            repos={
+                "sql": {"path": "./sql", "include": ["**/*.sql"], "exclude": []},
+                "powerbi": {"path": "./pbi", "include": ["**/*.tmdl"], "exclude": []},
+            },
+            mappings=[],
+            layers={},
+            output_dir="./docs",
+            site_dir="./site",
+            live_sources={
+                "dev": {"server": "host.example", "database": "devdb", "repo": "sql", "environment": "dev"}
+            },
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return config_path
+
+
+@pytest.mark.parametrize("mode", ["powerbi", "none"])
+def test_a_live_sources_sql_repo_survives_a_setup_that_names_no_local_sql(tmp_path: Path, mode: str):
+    # "Power BI only" (or discovery mode) on a live-snapshot estate: the `sql` repo is
+    # the live source's snapshot folder. Dropping it left live_sources.dev.repo naming
+    # a repo that was gone, and the config it wrote could not load.
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    io = ScriptedIO({"local_sources": mode, "add_mapping": False, "gold_layer": ["gold"]})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert not any("Saved, but not runnable" in n for n in io.notices)
+    assert "sql" in config.repos and config.repos["sql"].path == "./sql"
+    assert config.live_sources["dev"].repo == "sql"
+    # and what is on disk loads on its own
+    assert Config.load(config_path).live_sources["dev"].repo == "sql"
+
+
+def test_an_sql_repo_nothing_depends_on_is_still_dropped_when_no_sql_is_chosen(tmp_path: Path):
+    # The old behavior for a plain local sql repo: choosing Power BI only removes it.
+    config_path = tmp_path / "coop-data-doc.yml"
+    (tmp_path / "pbi").mkdir()
+    config_path.write_text(
+        render_config_yaml(
+            project_name="Plain",
+            repos={
+                "sql": {"path": "./sql-repo", "include": ["**/*.sql"], "exclude": []},
+                "powerbi": {"path": "./pbi", "include": ["**/*.tmdl"], "exclude": []},
+            },
+            mappings=[],
+            layers={},
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    config = wizard.run_setup(config_path, ScriptedIO({"local_sources": "powerbi"}))
+    assert config is not None
+    assert sorted(config.repos) == ["powerbi"]
+
+
+def test_a_live_dev_sql_repo_is_the_sql_source_and_is_never_asked_about(tmp_path: Path):
+    # The live dev database is the SQL source: setup does not offer "SQL" as a local
+    # folder, reads the snapshot's schemas for the layer step, and keeps the repo.
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    io = ScriptedIO({"add_mapping": False, "gold_layer": ["gold"]})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert [c.value for c in io.choices_for_select["local_sources"]] == ["powerbi", "none"]
+    assert not any(i.startswith("SQL repo path") for i in io.asked)
+    assert {"bronze_layer", "silver_layer", "gold_layer"} <= set(io.asked)
+    assert "gold" in [c.value for c in io.choices["gold_layer"]]
+    assert config.layers["gold"].schemas == ["gold"]
+    assert config.repos["sql"].path == "./sql" and config.live_sources["dev"].repo == "sql"
+    assert sorted(config.repos) == ["powerbi", "sql"]
