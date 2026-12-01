@@ -17,7 +17,6 @@ import tempfile
 from pathlib import Path
 
 import click
-import questionary
 
 from coop_data_doc import __version__, catalog_deps, cross_database, sqlsc_layout
 from coop_data_doc.config import (
@@ -45,22 +44,13 @@ from coop_data_doc.graph.serialize import to_json_file
 from coop_data_doc.layering import assign_layers, prune_schemas
 from coop_data_doc.linker.cache import CacheEntry, LineageCache
 from coop_data_doc.linker.resolver import ResolutionResult, link_graph
-from coop_data_doc.parsers.bim import parse_bim
-from coop_data_doc.parsers.parallel import _MAX_WORKERS, default_jobs, parse_sql_parallel
-from coop_data_doc.parsers.parse_cache import ParseCache
-from coop_data_doc.parsers.pbir import (
-    collapse_visuals,
-    link_reports_to_models,
-    link_visual_bindings,
-    parse_legacy_reports,
-    parse_pbir,
-    parse_pbir_definitions,
-)
-from coop_data_doc.parsers.pbix import parse_pbix
-from coop_data_doc.parsers.sql_objects import flag_silent_sql_files
-from coop_data_doc.parsers.sql_procs import resolve_stub_references
-from coop_data_doc.parsers.tmdl import link_composite_models, parse_tmdl
 from coop_data_doc.progress import Progress, should_enable
+
+# Tests patch this with a questionary stand-in. Left unset, the interactive
+# commands import the real package the first time they prompt — ``--help`` and
+# ``--version`` never do. The SQL parsers are imported the same way, inside the
+# scan/build path, so those commands do not load sqlglot either.
+questionary = None
 from coop_data_doc.render.markdown import render_markdown, write_diagnostics
 from coop_data_doc.render.site import SiteBuildError, build_site, write_mkdocs_config
 
@@ -78,12 +68,22 @@ DEFAULT_CONFIG = "coop-data-doc.yml"
 _log = logging.getLogger("coop_data_doc")
 
 
+def _questionary():
+    """The questionary module, or the double tests assigned to ``questionary``."""
+    if questionary is not None:
+        return questionary
+    import questionary as module
+
+    return module
+
+
 def build_graph(
     config: Config,
     progress: Progress | None = None,
     no_parse_cache: bool = False,
     jobs: int | None = None,
     deferred_caches: list | None = None,
+    prune_parse_cache: bool = True,
 ) -> tuple[LineageGraph, list[ParseWarning]]:
     """Crawl -> parse -> structural links -> prune -> assign layers, returning
     (graph, warnings). This is everything that does NOT depend on
@@ -102,7 +102,27 @@ def build_graph(
     ``--jobs N`` build byte-identical to a ``--jobs 1`` build and to a cold
     serial build. Only the SQL parsers fan out; every cross-file pass stays
     serial. ``jobs == 1`` is today's exact sequential path.
+
+    ``prune_parse_cache`` (default True) rewrites the parse cache with only the
+    keys this run hit or stored. That is safe once every configured repo was
+    crawled. A run that left a repo out — the setup wizard's dry run, when a
+    saved repo is not on disk yet — passes False so that repo's entries stay.
+    An incomplete crawl returns before the cache is written, so it never prunes.
     """
+    from coop_data_doc.parsers.bim import parse_bim
+    from coop_data_doc.parsers.parallel import default_jobs, parse_sql_parallel
+    from coop_data_doc.parsers.parse_cache import ParseCache
+    from coop_data_doc.parsers.pbir import (
+        link_visual_bindings,
+        parse_legacy_reports,
+        parse_pbir,
+        parse_pbir_definitions,
+    )
+    from coop_data_doc.parsers.pbix import parse_pbix
+    from coop_data_doc.parsers.sql_objects import flag_silent_sql_files
+    from coop_data_doc.parsers.sql_procs import resolve_stub_references
+    from coop_data_doc.parsers.tmdl import link_composite_models, parse_tmdl
+
     if jobs is None:
         jobs = default_jobs()
     progress = progress or Progress(enabled=False)
@@ -127,6 +147,10 @@ def build_graph(
     # Load is tolerant (corrupt/version-mismatch -> cold run + warning); the cache is
     # derivable so it is gitignored. A warm build is byte-identical to a cold one.
     parse_cache = ParseCache.load(config.base_dir / ".coop-data-doc-parse-cache.json")
+    # Only a crawl of every configured repo may drop keys. The flag is on the
+    # cache object so a deferred write (scan/build/check, after validation)
+    # prunes the same way an immediate write does.
+    parse_cache.prune_untouched = prune_parse_cache
     with progress.bar("Parsing SQL", total=2 * len(sql_entries)) as tick:
         warnings += parse_sql_parallel(
             sql_entries,
@@ -208,6 +232,8 @@ def resolve_graph(
     (result, warnings). Run this on a *copy* of a built graph when resolving the
     same estate against more than one mapping set.
     """
+    from coop_data_doc.parsers.pbir import collapse_visuals, link_reports_to_models
+
     progress = progress or Progress(enabled=False)
     cache = LineageCache.load(config.base_dir / ".lineage-cache.json")
     # A previous published generation can verify unsigned legacy decisions
@@ -513,15 +539,16 @@ def _interactive_home(ctx: click.Context) -> None:
     config_exists = config_path is not None and config_path.is_file()
     if config_exists:
         message = f"Found {config_path.name} at {config_path.parent}. What would you like to do?"
+        q = _questionary()
         choices = [
-            questionary.Choice("Update the docs (scan repos + rebuild everything)", "update"),
-            questionary.Choice("Show project status (config, docs, freshness)", "status"),
-            questionary.Choice("Scan only (refresh graph.json, no rendering)", "scan"),
-            questionary.Choice("Map ambiguous links now (interactive build)", "map"),
-            questionary.Choice("Change settings (re-run the setup wizard)", "setup"),
-            questionary.Choice("Check docs freshness (the CI gate)", "check"),
-            questionary.Choice("Check for updates & show the upgrade command", "upgrade"),
-            questionary.Choice("Exit", "exit"),
+            q.Choice("Update the docs (scan repos + rebuild everything)", "update"),
+            q.Choice("Show project status (config, docs, freshness)", "status"),
+            q.Choice("Scan only (refresh graph.json, no rendering)", "scan"),
+            q.Choice("Map ambiguous links now (interactive build)", "map"),
+            q.Choice("Change settings (re-run the setup wizard)", "setup"),
+            q.Choice("Check docs freshness (the CI gate)", "check"),
+            q.Choice("Check for updates & show the upgrade command", "upgrade"),
+            q.Choice("Exit", "exit"),
         ]
     else:
         message = (
@@ -529,14 +556,15 @@ def _interactive_home(ctx: click.Context) -> None:
             if config_path is not None
             else "No coop-data-doc.yml found in this folder or any parent. What would you like to do?"
         )
+        q = _questionary()
         choices = [
-            questionary.Choice("Set up interactively (recommended)", "setup"),
-            questionary.Choice("Write a starter config to edit by hand", "init"),
-            questionary.Choice("Exit", "exit"),
+            q.Choice("Set up interactively (recommended)", "setup"),
+            q.Choice("Write a starter config to edit by hand", "init"),
+            q.Choice("Exit", "exit"),
         ]
     try:
         # unsafe_ask: let Ctrl-C propagate so it exits 130, distinct from "Exit"
-        action = questionary.select(message, choices=choices).unsafe_ask()
+        action = _questionary().select(message, choices=choices).unsafe_ask()
     except OSError:
         click.echo(ctx.get_help())
         return
@@ -776,7 +804,7 @@ def setup(ctx: click.Context, path: str | None, transport: str) -> None:
     click.echo(saved)
     # offer to build right away; either way show the command to run it later
     try:
-        build_now = questionary.confirm("Build the docs now?", default=True, auto_enter=False).ask()
+        build_now = _questionary().confirm("Build the docs now?", default=True, auto_enter=False).ask()
     except (KeyboardInterrupt, OSError):
         build_now = None
     if build_now:
@@ -1535,6 +1563,8 @@ def _resolve_jobs(jobs: int | None) -> int:
     """A user-supplied ``--jobs`` value, capped at the worker ceiling; ``None``
     (flag omitted) resolves to the default (CPU count, already capped). Values
     below 1 are rejected by click's IntRange before reaching here."""
+    from coop_data_doc.parsers.parallel import _MAX_WORKERS, default_jobs
+
     if jobs is None:
         return default_jobs()
     return min(jobs, _MAX_WORKERS)

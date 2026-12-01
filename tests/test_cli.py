@@ -292,6 +292,37 @@ def test_build_retains_stale_lineage_cache_entries(tmp_path: Path):
     assert "pbi_table:sales.answered_elsewhere" in mappings
 
 
+def test_importing_the_cli_does_not_load_questionary_or_sqlglot():
+    """--version and --help must not pay for questionary or the SQL parsers.
+
+    Those imports used to run at cli import time, so every command — including
+    --help and --version — loaded them. Interactive commands and a real scan
+    still import them when they run.
+    """
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from click.testing import CliRunner
+from coop_data_doc.cli import cli
+assert "questionary" not in sys.modules
+assert "sqlglot" not in sys.modules
+assert "coop_data_doc.parsers.sql_common" not in sys.modules
+runner = CliRunner()
+version = runner.invoke(cli, ["--version"])
+help_text = runner.invoke(cli, ["--help"])
+assert version.exit_code == 0, version.output
+assert "coop-data-doc" in version.output
+assert help_text.exit_code == 0, help_text.output
+assert "Usage:" in help_text.output
+assert "questionary" not in sys.modules
+assert "sqlglot" not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_version():
     runner = CliRunner()
     result = runner.invoke(cli, ["--version"], obj={})

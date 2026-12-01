@@ -18,7 +18,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Literal, TextIO
 
-import questionary
+# Tests patch this with a questionary stand-in. Left unset, the terminal
+# wizard imports the real package when a QuestionaryWizardIO is constructed,
+# so the JSONL transport never loads it.
+questionary = None
 
 MAX_JSONL_LINE = 1024 * 1024
 _CHOICE_PREVIEW_LIMIT = 8
@@ -109,16 +112,25 @@ class WizardIO(ABC):
         """Show a non-interactive notice."""
 
 
+def _questionary():
+    """The questionary module, or the double tests assigned to ``questionary``."""
+    if questionary is not None:
+        return questionary
+    import questionary as module
+
+    return module
+
+
 class QuestionaryWizardIO(WizardIO):
     """Terminal implementation backed by questionary.
 
     Reads the ``questionary`` module via the module-level name so tests can
     monkeypatch ``wizard_io.questionary`` (as they previously patched
-    ``wizard.questionary``).
+    ``wizard.questionary``). The package itself is imported on first use.
     """
 
     def __init__(self) -> None:
-        self._q = questionary
+        self._q = _questionary()
 
     def _ask(self, prompt) -> object:
         try:

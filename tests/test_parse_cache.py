@@ -487,3 +487,102 @@ def test_cli_no_parse_cache_flag_on_scan_and_check(tmp_path: Path):
     assert check.exit_code in (0, 1, 2)
     update = run(["update", "--non-interactive", "--skip-html", "--no-parse-cache"], tmp_path)
     assert update.exit_code == 0
+
+
+def _cache_keys(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))["cache"]
+
+
+def test_full_scan_drops_parse_cache_entries_it_did_not_use(tmp_path: Path):
+    """A completed scan of every configured repo rewrites the cache with only
+    the keys that scan hit or stored. Stale content hashes, entries from an
+    older tool version, and entries for a repo that is no longer configured
+    must not accumulate. The published graph stays byte-identical."""
+    setup_workspace(tmp_path)
+    assert run(["scan", "--non-interactive"], tmp_path).exit_code == 0
+    cache_path = tmp_path / PARSE_CACHE
+    graph_path = tmp_path / "data-docs" / "graph.json"
+    before_keys = _cache_keys(cache_path)
+    before_graph = graph_path.read_bytes()
+    assert before_keys
+
+    sample = next(iter(before_keys))
+    parts = sample.split("\x1f")
+    assert len(parts) == 5
+    stale_version = "\x1f".join(["0.0.0", *parts[1:]])
+    stale_hash = "\x1f".join([*parts[:-1], "0" * 64])
+    stale_repo = "\x1f".join([parts[0], parts[1], parts[2], "warehouse/old.sql", "ab" * 32])
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    for key in (stale_version, stale_hash, stale_repo):
+        data["cache"][key] = {"nodes": {}, "edges": [], "warnings": []}
+    cache_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    assert run(["scan", "--non-interactive"], tmp_path).exit_code == 0
+    after_keys = _cache_keys(cache_path)
+    assert stale_version not in after_keys
+    assert stale_hash not in after_keys
+    assert stale_repo not in after_keys
+    assert set(after_keys) == set(before_keys)
+    assert graph_path.read_bytes() == before_graph
+
+
+def test_editing_one_sql_file_replaces_its_parse_cache_entries(tmp_path: Path):
+    """One edit replaces that file's two pass keys. It must not leave the
+    previous content-hash entries behind (the cache grew by two keys per edit)."""
+    setup_workspace(tmp_path)
+    assert run(["scan", "--non-interactive"], tmp_path).exit_code == 0
+    cache_path = tmp_path / PARSE_CACHE
+    before = set(_cache_keys(cache_path))
+    sql = tmp_path / "sql-repo" / "views" / "sales" / "dim_customer.sql"
+    sql.write_text(sql.read_text(encoding="utf-8") + "\n-- edited\n", encoding="utf-8")
+
+    assert run(["scan", "--non-interactive"], tmp_path).exit_code == 0
+    after = set(_cache_keys(cache_path))
+    assert len(after) == len(before)
+    dropped, added = before - after, after - before
+    assert len(dropped) == len(added) == 2
+    assert all("sql/views/sales/dim_customer.sql" in key for key in dropped | added)
+
+
+def test_wizard_dry_run_keeps_parse_cache_entries_for_repos_it_did_not_scan(tmp_path: Path):
+    """Setup scans only the repos that are on disk. Entries for a saved repo
+    this pass did not crawl must stay until a full scan."""
+    sql = tmp_path / "sql"
+    sql.mkdir()
+    (sql / "t.sql").write_text("CREATE TABLE dbo.t (id INT);\nGO\n", encoding="utf-8")
+    cache_path = tmp_path / PARSE_CACHE
+    stale = "1.6.4\x1ftsql\x1fobjects\x1fwarehouse/old.sql\x1f" + "ab" * 32
+    cache_path.write_text(
+        json.dumps(
+            {
+                "version": CACHE_VERSION,
+                "cache": {stale: {"nodes": {}, "edges": [], "warnings": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from coop_data_doc.wizard import _scan_estate
+
+    class _Notices:
+        def notice(self, message: str) -> None:
+            return None
+
+    parsed = _scan_estate(
+        io=_Notices(),  # type: ignore[arg-type]
+        base_dir=tmp_path,
+        project_name="Partial",
+        sql_path="./sql",
+        pbi_path=None,
+        sql_include=["**/*.sql"],
+        sql_exclude=[],
+        pbi_include=[],
+        pbi_exclude=[],
+        sql_dialect="tsql",
+        extra_repos={"warehouse": {"path": "./missing-warehouse", "include": ["**/*.sql"], "exclude": []}},
+        saved_repos={"sql", "warehouse"},
+    )
+    assert parsed is not None
+    after = _cache_keys(cache_path)
+    assert stale in after
+    assert any("\x1fsql/t.sql\x1f" in key for key in after)

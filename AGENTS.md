@@ -274,7 +274,11 @@ Incremental per-file SQL parse cache (content-hashed): unchanged SQL files are r
 instead of re-parsed on the next build. **Do NOT commit this file** — it is *derivable*
 (a cold rebuild reproduces it) and already gitignored. It is transparent (a warm build is
 byte-identical to a cold one) and self-healing (a corrupt/stale cache degrades to a cold
-parse with a `parse_cache_invalid` warning, which is a warning, never a CI failure). Pass
+parse with a `parse_cache_invalid` warning, which is a warning, never a CI failure). A
+full scan rewrites it with only the keys that scan hit or stored, so an edit or a tool
+upgrade does not leave the previous key behind; a run that did not crawl every configured
+repo (the setup wizard's dry run, when a saved repo is not on disk) leaves the other
+repos' entries in place. Pass
 `--no-parse-cache` to `scan`/`build`/`update`/`check` to bypass it.
 
 ## Retired: review findings composition

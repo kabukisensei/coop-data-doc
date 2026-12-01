@@ -41,6 +41,12 @@ A single JSON file (``.coop-data-doc-parse-cache.json``) sibling of
 is gitignored and never a source of truth. Load is tolerant — missing, corrupt,
 or version-mismatched files degrade to an empty cache (a cold run) plus a
 warning, never a crash — mirroring ``linker/cache.py``.
+
+A full scan (every configured repo was crawled) rewrites the file with only the
+keys that scan hit or stored. An edit, a deleted file, or a tool upgrade
+therefore drops the previous key instead of leaving it to be re-parsed on every
+later run. A run that left a repo out does not prune: that repo's entries stay
+until a scan actually crawls it.
 """
 
 from __future__ import annotations
@@ -140,6 +146,14 @@ class ParseCache:
         # --no-parse-cache count as misses (they are re-parsed).
         self.hits = 0
         self.misses = 0
+        # Keys returned by ``get`` or stored by ``put`` during this run. A full
+        # scan writes only these (see ``prune_untouched``); keys merely loaded
+        # from disk are the previous content hashes and old tool versions.
+        self.touched: set[str] = set()
+        # Set by the pipeline only after a crawl of every configured repo.
+        # Direct ``write`` calls (and a scan that left a repo out) keep every
+        # loaded entry, so a partial run cannot drop a repo it did not see.
+        self.prune_untouched = False
 
     @classmethod
     def load(cls, path: Path | str) -> ParseCache:
@@ -210,19 +224,37 @@ class ParseCache:
         return cache
 
     def get(self, key: str) -> ParseCacheEntry | None:
-        """Look up a file's cached contribution; None on miss."""
-        return self.entries.get(key)
+        """Look up a file's cached contribution; None on miss.
+
+        A hit marks the key used, so a later full-scan write keeps it. A miss
+        does not: the following ``put`` of the re-parsed contribution is what
+        keeps the new key, and the previous content hash stays untouched.
+        """
+        entry = self.entries.get(key)
+        if entry is not None:
+            self.touched.add(key)
+        return entry
 
     def put(self, key: str, entry: ParseCacheEntry) -> None:
         """Store a file's contribution in memory (written once via ``write``)."""
         self.entries[key] = entry
+        self.touched.add(key)
 
     def write(self) -> None:
         """Persist with sorted keys + stable formatting; a write failure is
-        swallowed (the cache is derivable — the next run just re-parses)."""
+        swallowed (the cache is derivable — the next run just re-parses).
+
+        When ``prune_untouched`` is set (a scan that crawled every configured
+        repo), only keys hit or stored this run are written. Otherwise every
+        loaded entry is kept, which is what a run that did not see some repo
+        must do.
+        """
+        entries = self.entries
+        if self.prune_untouched:
+            entries = {key: self.entries[key] for key in self.entries if key in self.touched}
         payload = {
             "version": CACHE_VERSION,
-            "cache": {key: self.entries[key].model_dump() for key in sorted(self.entries)},
+            "cache": {key: entries[key].model_dump() for key in sorted(entries)},
         }
         try:
             self.path.write_text(

@@ -16,7 +16,8 @@ intent and no statement here changes anything):
   stores it;
 * ``sys.columns`` / ``sys.types``: each table's columns, written as a plain
   ``CREATE TABLE`` (names, types, nullability; no keys, indexes or defaults,
-  which carry no lineage);
+  which carry no lineage). A user-defined alias keeps the schema and case
+  the catalog recorded (``[sales].[Phone]``); a system type is the base type;
 * ``sys.sql_expression_dependencies``: the database's own dependency list,
   written as ``Dependencies.json`` in the shape ``catalog_deps`` checks the
   parsed lineage against. A platform without that view only loses the check.
@@ -62,6 +63,23 @@ QUERY_TIMEOUT_SECONDS = 300
 # result-set cache) and coop-sql-source-control's own bookkeeping tables (`sqlsc`).
 _PLATFORM_SCHEMAS = frozenset({"sys", "information_schema", "queryinsights", "_rsc", "sqlsc"})
 
+# SSMS database diagrams and the procedures/function that serve them. The same
+# names coop-sql-source-control leaves out of a scripted repo (catalog.py
+# ``_DIAGRAM_OBJECTS``): they are SSMS's, and only ever live in ``dbo``.
+_DIAGRAM_OBJECTS = frozenset(
+    {
+        "sysdiagrams",
+        "sp_upgraddiagrams",
+        "sp_helpdiagrams",
+        "sp_helpdiagramdefinition",
+        "sp_creatediagram",
+        "sp_renamediagram",
+        "sp_alterdiagram",
+        "sp_dropdiagram",
+        "fn_diagramobjects",
+    }
+)
+
 # sys.objects type code -> (folder, word used in Dependencies.json)
 _TYPES: dict[str, tuple[str, str]] = {
     "U": ("Tables", "table"),
@@ -96,7 +114,8 @@ WHERE o.is_ms_shipped = 0
 """
 
 COLUMNS_SQL = """
-SELECT c.object_id, c.column_id, c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable
+SELECT c.object_id, c.column_id, c.name, t.name, SCHEMA_NAME(t.schema_id), t.is_user_defined,
+       c.max_length, c.precision, c.scale, c.is_nullable
 FROM sys.columns AS c
 JOIN sys.objects AS o ON o.object_id = c.object_id
 JOIN sys.types AS t ON t.user_type_id = c.user_type_id
@@ -131,8 +150,11 @@ class Catalog:
     # (object_id, schema, name, type code)
     objects: list[tuple[int, str, str, str]] = field(default_factory=list)
     definitions: dict[int, str | None] = field(default_factory=dict)
-    # object_id -> [(column_id, name, type, max_length, precision, scale, nullable)]
-    columns: dict[int, list[tuple[int, str, str, int, int, int, bool]]] = field(default_factory=dict)
+    # object_id -> [(column_id, name, type, type_schema, user_defined,
+    #                 max_length, precision, scale, nullable)]
+    columns: dict[int, list[tuple[int, str, str, str | None, bool, int, int, int, bool]]] = field(
+        default_factory=dict
+    )
     # None when the platform could not list them; the reason is in dependencies_error
     dependencies: list[dict[str, Any]] | None = None
     dependencies_error: str | None = None
@@ -376,24 +398,40 @@ def _rows(conn: Any, sql: str) -> list[tuple]:
         cursor.close()
 
 
+def _is_diagram_object(schema: str, name: str) -> bool:
+    """True for SSMS's diagram table and its helper procedures/function in dbo."""
+    return schema == "dbo" and name in _DIAGRAM_OBJECTS
+
+
 def read_catalog(conn: Any) -> Catalog:
     """Read every catalog list. The object, module and column reads must all succeed
     (their error propagates, and nothing is written); the dependency list is optional."""
     catalog = Catalog()
     for object_id, schema, name, code in _rows(conn, OBJECTS_SQL):
-        if str(schema).lower() in _PLATFORM_SCHEMAS:
+        if str(schema).lower() in _PLATFORM_SCHEMAS or _is_diagram_object(str(schema), str(name)):
             continue
         catalog.objects.append((int(object_id), str(schema), str(name), str(code).strip()))
     for object_id, definition in _rows(conn, MODULES_SQL):
         catalog.definitions[int(object_id)] = definition
-    for object_id, column_id, name, type_name, max_length, precision, scale, nullable in _rows(
-        conn, COLUMNS_SQL
-    ):
+    for (
+        object_id,
+        column_id,
+        name,
+        type_name,
+        type_schema,
+        user_defined,
+        max_length,
+        precision,
+        scale,
+        nullable,
+    ) in _rows(conn, COLUMNS_SQL):
         catalog.columns.setdefault(int(object_id), []).append(
             (
                 int(column_id),
                 str(name),
                 str(type_name),
+                None if type_schema is None else str(type_schema),
+                bool(user_defined),
                 int(max_length or 0),
                 int(precision or 0),
                 int(scale or 0),
@@ -476,8 +514,26 @@ _SCALE_TYPES = frozenset({"datetime2", "time", "datetimeoffset"})
 _PLAIN_TYPE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
-def type_text(name: str, max_length: int, precision: int, scale: int) -> str:
-    """A column's type as T-SQL writes it (``varchar(50)``, ``decimal(18, 2)``)."""
+def type_text(
+    name: str,
+    max_length: int,
+    precision: int,
+    scale: int,
+    *,
+    type_schema: str | None = None,
+    user_defined: bool = False,
+) -> str:
+    """A column's type as T-SQL writes it (``varchar(50)``, ``decimal(18, 2)``).
+
+    A user-defined alias is written ``[schema].[Type]``, keeping the case the
+    catalog recorded. A system type is the base type, lowercased, with its
+    length, precision, or scale — including when the caller also passes the
+    ``sys`` schema the catalog reports for it.
+    """
+    if user_defined:
+        if type_schema:
+            return f"{_quote(type_schema)}.{_quote(name)}"
+        return _quote(name)
     lowered = name.lower()
     if lowered in _LENGTH_TYPES:
         return f"{lowered}({'max' if max_length == -1 else max_length})"
@@ -490,12 +546,17 @@ def type_text(name: str, max_length: int, precision: int, scale: int) -> str:
     return lowered if _PLAIN_TYPE.match(lowered) else _quote(name)
 
 
-def table_text(schema: str, name: str, columns: list[tuple[int, str, str, int, int, int, bool]]) -> str:
+def table_text(
+    schema: str, name: str, columns: list[tuple[int, str, str, str | None, bool, int, int, int, bool]]
+) -> str:
     """A plain ``CREATE TABLE`` listing the columns in catalog order."""
-    lines = [
-        f"    {_quote(col)} {type_text(type_name, length, precision, scale)} {'NULL' if nullable else 'NOT NULL'}"
-        for _, col, type_name, length, precision, scale, nullable in sorted(columns)
-    ]
+    lines = []
+    for _, col, type_name, type_schema, user_defined, length, precision, scale, nullable in sorted(columns):
+        rendered = type_text(
+            type_name, length, precision, scale, type_schema=type_schema, user_defined=user_defined
+        )
+        nullability = "NULL" if nullable else "NOT NULL"
+        lines.append(f"    {_quote(col)} {rendered} {nullability}")
     return f"CREATE TABLE {_quote(schema)}.{_quote(name)} (\n" + ",\n".join(lines) + "\n);\n"
 
 

@@ -8,13 +8,24 @@ from __future__ import annotations
 
 import sys
 
-import questionary
-
 from coop_data_doc.graph.model import Node
 from coop_data_doc.linker.cache import CacheEntry
 
 EXTERNAL_CHOICE = "__external__"
 SKIP_CHOICE = "__skip__"
+
+# Tests patch this with a questionary stand-in. Left unset, the prompt imports
+# the real package when it actually asks — importing this module does not.
+questionary = None
+
+
+def _questionary():
+    """The questionary module, or the double tests assigned to ``questionary``."""
+    if questionary is not None:
+        return questionary
+    import questionary as module
+
+    return module
 
 
 class TerminalUnavailable(RuntimeError):
@@ -40,18 +51,16 @@ def prompt_resolution(pbi_node: Node, source_desc: str, candidates: list[tuple[s
     """Ask the user to map one Power BI table to a SQL object; returns
     the chosen CacheEntry. Raises KeyboardInterrupt on Ctrl-C/EOF.
     """
+    q = _questionary()
     choices: list = [
-        questionary.Choice(title=f"{node_id}   ({score:.2f})", value=node_id)
-        for node_id, score in candidates[:10]
+        q.Choice(title=f"{node_id}   ({score:.2f})", value=node_id) for node_id, score in candidates[:10]
     ]
-    choices.append(questionary.Separator())
-    choices.append(
-        questionary.Choice(title="🌐 Mark as external source (not in these repos)", value=EXTERNAL_CHOICE)
-    )
-    choices.append(questionary.Choice(title="⏭  Skip for now", value=SKIP_CHOICE))
+    choices.append(q.Separator())
+    choices.append(q.Choice(title="🌐 Mark as external source (not in these repos)", value=EXTERNAL_CHOICE))
+    choices.append(q.Choice(title="⏭  Skip for now", value=SKIP_CHOICE))
 
     try:
-        answer = questionary.select(
+        answer = q.select(
             f"Map Power BI table '{pbi_node.name}' (source: {source_desc}) to:",
             choices=choices,
         ).ask()
