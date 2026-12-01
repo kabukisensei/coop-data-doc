@@ -295,6 +295,7 @@ def _scan_estate(
     pbi_exclude: list[str],
     sql_dialect: str,
     extra_repos: dict[str, dict[str, object]] | None = None,
+    saved_repos: set[str] | None = None,
 ) -> LineageGraph | None:
     """Parse the estate ONCE, before the layer and mapping questions, so both
     steps confirm discovered facts instead of asking for typed names (issue
@@ -311,15 +312,23 @@ def _scan_estate(
 
     # A kept repo that is not on disk (not cloned, no snapshot yet) is left out
     # of the dry run; it never turns the scan off for the repos being set up.
-    extra_repos = {
-        key: repo for key, repo in sorted((extra_repos or {}).items()) if on_disk(repo.get("path"))
-    }
+    supplied_extra = extra_repos or {}
+    extra_repos = {key: repo for key, repo in sorted(supplied_extra.items()) if on_disk(repo.get("path"))}
     if sql_path is not None and not on_disk(sql_path):
         return None  # local sql repo not cloned yet; callers use manual entry
     if pbi_path is not None and not on_disk(pbi_path):
         pbi_path = None  # not cloned yet: scan the other repos without it
     if sql_path is None and pbi_path is None and not extra_repos:
         return None  # nothing to scan; callers use manual entry
+    # Repos this dry run will actually crawl. A saved repo that is not among
+    # them (not on disk yet, or not part of this pass) still has parse-cache
+    # entries; pruning now would drop them even if the user cancels setup.
+    crawled = set(extra_repos)
+    if sql_path is not None:
+        crawled.add("sql")
+    if pbi_path is not None:
+        crawled.add("powerbi")
+    partial = saved_repos is not None and not set(saved_repos) <= crawled
 
     from coop_data_doc.cli import build_graph  # lazy: avoid the wizard<->cli cycle
     from coop_data_doc.progress import Progress, should_enable
@@ -342,7 +351,11 @@ def _scan_estate(
         extra_repos=extra_repos,
     )
     try:
-        parsed, _ = build_graph(config, progress=Progress(should_enable(quiet=False)))
+        parsed, _ = build_graph(
+            config,
+            progress=Progress(should_enable(quiet=False)),
+            prune_parse_cache=not partial,
+        )
     except Exception as exc:  # noqa: BLE001 — a failed dry-run degrades to typed prompts
         # Without a local sql repo nothing is typed instead: the saved values stay.
         then = (
@@ -924,6 +937,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         pbi_exclude=pbi_exclude,
         sql_dialect=sql_dialect,
         extra_repos=extra_repos,
+        saved_repos=set(existing.repos) if existing is not None else None,
     )
 
     # --- medallion layers: assign by SCHEMA (the common case) ---

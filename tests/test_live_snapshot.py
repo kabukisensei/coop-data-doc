@@ -50,11 +50,11 @@ MODULES = [
     (5, "CREATE VIEW queryinsights.exec_requests_history AS SELECT 1 AS x;"),
 ]
 COLUMNS = [
-    (1, 2, "customer_name", "varchar", 100, 0, 0, True),
-    (1, 1, "customer_id", "int", 4, 10, 0, False),
-    (1, 3, "region", "nvarchar", 40, 0, 0, True),
-    (1, 4, "balance", "decimal", 9, 18, 2, True),
-    (8, 1, "object_name", "varchar", 200, 0, 0, False),
+    (1, 2, "customer_name", "varchar", "sys", False, 100, 0, 0, True),
+    (1, 1, "customer_id", "int", "sys", False, 4, 10, 0, False),
+    (1, 3, "region", "nvarchar", "sys", False, 40, 0, 0, True),
+    (1, 4, "balance", "decimal", "sys", False, 9, 18, 2, True),
+    (8, 1, "object_name", "varchar", "sys", False, 200, 0, 0, False),
 ]
 DEPENDENCIES = [
     ("sales", "dim_customer", "V ", "silver", "customers", "U ", None, None),
@@ -488,6 +488,73 @@ def test_type_text(name, max_length, precision, scale, expected):
     assert live.type_text(name, max_length, precision, scale) == expected
 
 
+# SSMS database-diagram support objects. Same names coop-sql-source-control
+# skips (catalog.py _DIAGRAM_OBJECTS): the table plus the procedures and
+# function SSMS installs in dbo.
+_DIAGRAM_OBJECTS = (
+    ("U ", "sysdiagrams"),
+    ("P ", "sp_upgraddiagrams"),
+    ("P ", "sp_helpdiagrams"),
+    ("P ", "sp_helpdiagramdefinition"),
+    ("P ", "sp_creatediagram"),
+    ("P ", "sp_renamediagram"),
+    ("P ", "sp_alterdiagram"),
+    ("P ", "sp_dropdiagram"),
+    ("FN", "fn_diagramobjects"),
+)
+
+
+def test_ssms_diagram_objects_are_not_scripted(tmp_path: Path):
+    """dbo.sysdiagrams and the sp_*diagram* / fn_diagramobjects helpers are
+    SSMS's, not the estate's. A same-named table in another schema is kept."""
+    objects = [(100 + i, "dbo", name, code) for i, (code, name) in enumerate(_DIAGRAM_OBJECTS)]
+    objects += [(200, "sales", "sysdiagrams", "U "), (201, "dbo", "usp_keep", "P ")]
+    modules = [
+        (100 + i, f"CREATE PROCEDURE dbo.{name} AS SELECT 1;")
+        for i, (code, name) in enumerate(_DIAGRAM_OBJECTS)
+        if code != "U "
+    ]
+    modules.append((201, "CREATE PROCEDURE dbo.usp_keep AS SELECT 1;"))
+    columns = [
+        (100, 1, "name", "sysname", "sys", False, 256, 0, 0, True),
+        (200, 1, "diagram_name", "nvarchar", "sys", False, 200, 0, 0, False),
+    ]
+    result = take(
+        workspace(tmp_path),
+        FakeConnection(objects=objects, modules=modules, columns=columns, dependencies=[]),
+    )
+    folder = tmp_path / "live" / "warehouse"
+    written = {path.name for path in folder.rglob("*.sql")}
+    for _code, name in _DIAGRAM_OBJECTS:
+        assert f"dbo.{name}.sql" not in written
+    assert "sales.sysdiagrams.sql" in written
+    assert "dbo.usp_keep.sql" in written
+    assert result.counts == {"procedure": 1, "table": 1}
+    assert result.unread == []
+
+
+def test_user_defined_alias_keeps_schema_and_case(tmp_path: Path):
+    """A [sales].[Phone] alias must not be scripted as the lowercased bare name.
+
+    System types stay the base type (lowercased, with length). The column list
+    has to carry the type's schema and whether it is user-defined, which is
+    what sqlsc's catalog read selects.
+    """
+    assert "SCHEMA_NAME(t.schema_id)" in live.COLUMNS_SQL
+    assert "t.is_user_defined" in live.COLUMNS_SQL
+    assert live.type_text("INT", 4, 10, 0, type_schema="sys", user_defined=False) == "int"
+    assert live.type_text("Phone", 40, 0, 0, type_schema="sales", user_defined=True) == "[sales].[Phone]"
+    objects = [(1, "dbo", "people", "U ")]
+    columns = [(1, 1, "phone", "Phone", "sales", True, 40, 0, 0, False)]
+    result = take(
+        workspace(tmp_path),
+        FakeConnection(objects=objects, modules=[], columns=columns, dependencies=[]),
+    )
+    text = (tmp_path / "live" / "warehouse" / "Tables" / "dbo.people.sql").read_text(encoding="utf-8")
+    assert text == ("CREATE TABLE [dbo].[people] (\n    [phone] [sales].[Phone] NOT NULL\n);\n")
+    assert result.counts == {"table": 1}
+
+
 def test_file_names_escape_what_windows_refuses():
     assert live.relative_path("my.schema", "a/b:c", "V") == "Views/my%2Eschema.a%2Fb%3Ac.sql"
     assert live.relative_path("dbo", "ends.", "U") == "Tables/dbo.ends%2E.sql"
@@ -496,7 +563,10 @@ def test_file_names_escape_what_windows_refuses():
 
 def test_names_that_differ_only_by_case_do_not_overwrite_each_other(tmp_path: Path):
     objects = [(1, "dbo", "Orders", "U "), (2, "dbo", "orders", "U ")]
-    columns = [(1, 1, "a", "int", 4, 10, 0, False), (2, 1, "b", "int", 4, 10, 0, False)]
+    columns = [
+        (1, 1, "a", "int", "sys", False, 4, 10, 0, False),
+        (2, 1, "b", "int", "sys", False, 4, 10, 0, False),
+    ]
     result = take(workspace(tmp_path), FakeConnection(objects=objects, modules=[], columns=columns))
     assert result.counts == {"table": 1}
     assert [u["why"] for u in result.unread] == ["file name collides"]

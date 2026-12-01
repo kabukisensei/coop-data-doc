@@ -604,6 +604,9 @@ the next build (the console prints e.g. `Parsing SQL (312 cached, 5 parsed)`). I
 **transparent** — a warm build is byte-identical to a cold one — and **derivable**, so it
 is gitignored and never committed. It self-heals: a corrupt or version-mismatched cache
 degrades to a cold parse (a `parse_cache_invalid` warning, never a failure) and is rewritten.
+A full scan keeps only the entries that scan used, so editing a file does not leave the
+old content-hash entry in the file; a run that did not crawl every configured repo does
+not drop the entries for the repos it skipped.
 Pass `--no-parse-cache` to force a cold parse.
 
 ### Agent / CI commands
