@@ -249,12 +249,15 @@ def _candidate_config(
     layers: dict[str, dict[str, list[str]]],
     ignore_schemas: list[str],
     extra_repos: dict[str, dict[str, object]] | None = None,
+    live_sources: dict[str, dict[str, object]] | None = None,
 ) -> Config:
     """A throwaway Config built from the wizard's in-flight answers (never
     written to disk), for dry-run scanning/linking. ``extra_repos`` are the
     saved config's other repos (a second live source's folder, say), which the
     wizard keeps but never asks about: the dry run must see them too, or the
-    layer step never offers their schemas."""
+    layer step never offers their schemas. ``live_sources`` are the saved live
+    sources: without them a cross-database reference between two live sources
+    stays a ``db.schema`` stub, which the layer step would offer as a schema."""
     repos: dict[str, dict[str, object]] | None = None
     if extra_repos:
         repos = {key: dict(repo) for key, repo in extra_repos.items()}
@@ -262,11 +265,22 @@ def _candidate_config(
             repos["sql"] = {"path": sql_path, "include": sql_include, "exclude": sql_exclude}
         if pbi_path is not None:
             repos["powerbi"] = {"path": pbi_path, "include": pbi_include, "exclude": pbi_exclude}
+    # Only the live sources whose repo this dry run has (a kept repo not on disk
+    # is left out of the scan, and the config refuses a repo-less live source).
+    scanned_repos = set(repos or ()) | {
+        key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path
+    }
+    live = {
+        name: dict(source)
+        for name, source in (live_sources or {}).items()
+        if source.get("repo") in scanned_repos
+    }
     rendered = render_config_yaml(
         project_name=project_name,
         sql_path=sql_path,
         pbi_path=pbi_path,
         repos=repos,
+        live_sources=live or None,
         mappings=mappings,
         layers=layers,
         ignore_schemas=ignore_schemas,
@@ -296,6 +310,7 @@ def _scan_estate(
     sql_dialect: str,
     extra_repos: dict[str, dict[str, object]] | None = None,
     saved_repos: set[str] | None = None,
+    live_sources: dict[str, dict[str, object]] | None = None,
 ) -> LineageGraph | None:
     """Parse the estate ONCE, before the layer and mapping questions, so both
     steps confirm discovered facts instead of asking for typed names (issue
@@ -349,6 +364,7 @@ def _scan_estate(
         layers={},
         ignore_schemas=[],
         extra_repos=extra_repos,
+        live_sources=live_sources,
     )
     try:
         parsed, _ = build_graph(
@@ -733,9 +749,23 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         or "Coop BI Estate"
     )
 
+    sources_by_mode: dict[str, set[str]] = {
+        "both": {"sql", "powerbi"},
+        "sql": {"sql"},
+        "powerbi": {"powerbi"},
+        "none": set(),
+    }
+    # A live dev database writes its snapshot into the repo it names, and that repo
+    # may be called `sql` or `powerbi` (coop's setup names the live dev warehouse's
+    # folder `sql`). Such a repo IS the SQL source: it is read as one (schemas to
+    # layers below), so it is never offered as a local folder and never dropped by
+    # the answer — offering it let a default rerun loop on its folder pick, and a
+    # typed Power BI folder repoint the snapshot repo.
+    live_repos = {live.repo for live in existing.live_sources.values()} if existing else set()
+    live_local = {"sql", "powerbi"} & live_repos
     # Local source is progressive, not a prerequisite. A new engagement may
     # begin with neither side, one side, or only a scoped portion of a repo.
-    prior_sources = set(existing.repos) if existing else {"sql", "powerbi"}
+    prior_sources = (set(existing.repos) if existing else {"sql", "powerbi"}) - live_local
     if {"sql", "powerbi"}.issubset(prior_sources):
         source_default = "both"
     elif "sql" in prior_sources:
@@ -750,23 +780,36 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         WizardChoice("Power BI models / reports only", value="powerbi"),
         WizardChoice("No local source yet — discovery mode", value="none"),
     ]
-    # A live dev database whose snapshot folder is the `sql` repo IS the SQL source:
-    # it is read as one (schemas to layers below), so it is never asked about as a
-    # local folder and never dropped by the answer.
-    live_sql = existing is not None and any(live.repo == "sql" for live in existing.live_sources.values())
-    if live_sql:
-        io.notice(
-            "\nSQL comes from the live dev database (its snapshot folder is the `sql` repo),"
-            "\nso only the other local sources are asked about. The schemas it holds are"
-            "\noffered in the layer step below."
+    if live_local:
+        repos_word = " and ".join(f"`{key}`" for key in ("sql", "powerbi") if key in live_local)
+        plural = "s are" if len(live_local) > 1 else " is"
+        they, them = ("they", "them") if len(live_local) > 1 else ("it", "it")
+        # The layer step below offers the snapshot's schemas only once a snapshot
+        # has been taken: promise it only when a folder is on disk (the dry run
+        # scans every snapshot repo that is, so one of two is enough).
+        snapshot_on_disk = any(
+            (base_dir / Path(existing.repos[key].path).expanduser()).resolve().is_dir() for key in live_local
         )
+        io.notice(
+            f"\nSQL comes from the live dev database (its snapshot folder{plural} the {repos_word}"
+            f"\nrepo{'s' if len(live_local) > 1 else ''}), so only the other local sources are asked about."
+            + (
+                f"\nThe schemas {they} hold are offered in the layer step below."
+                if snapshot_on_disk
+                else f"\nOnce `coop-data-doc snapshot` has written {them}, the schemas {they} hold are offered"
+                "\nin the layer step."
+            )
+        )
+        from_live = "(SQL from the live dev database)"
         source_choices = [
-            WizardChoice("Power BI models / reports (SQL from the live dev database)", value="powerbi"),
-            WizardChoice(
-                "No other local source yet — discovery mode (SQL from the live dev database)", value="none"
-            ),
+            WizardChoice(f"{label} {from_live}", value=value)
+            for label, value in (
+                ("SQL / warehouse code", "sql"),
+                ("Power BI models / reports", "powerbi"),
+                ("No other local source yet — discovery mode", "none"),
+            )
+            if not sources_by_mode[value] & live_local
         ]
-        source_default = "powerbi" if "powerbi" in prior_sources else "none"
     source_choices.sort(key=lambda choice: choice.value != source_default)
     source_mode = io.select(
         "local_sources",
@@ -774,12 +817,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         source_choices,
         default=source_default,
     )
-    selected_sources = {
-        "both": {"sql", "powerbi"},
-        "sql": {"sql"},
-        "powerbi": {"powerbi"},
-        "none": set(),
-    }[source_mode]
+    selected_sources = sources_by_mode[source_mode]
     sql_path: str | None = None
     pbi_path: str | None = None
     if selected_sources:
@@ -790,9 +828,16 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             "setup later as more of the estate becomes available.\n"
         )
     else:
+        # With SQL from a live dev database only the other side is awaited.
+        awaited = (
+            " or ".join(
+                name for key, name in (("sql", "SQL"), ("powerbi", "Power BI")) if key not in live_local
+            )
+            or "more local"
+        )
         io.notice(
             "\nDiscovery mode selected: no local source is required. This creates a valid\n"
-            "starting config; rerun setup when SQL or Power BI code becomes available.\n"
+            f"starting config; rerun setup when {awaited} code becomes available.\n"
         )
     if "sql" in selected_sources:
         sql_path = _ask_repo_path(
@@ -809,10 +854,52 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             base_dir,
         )
 
-    output_default = existing.output.dir if existing else "./data-docs"
-    output_dir = (
-        io.text("output_dir", "Markdown output folder:", default=output_default).strip() or output_default
+    # The saved config's other repos (kept as they are below): scanned too, so
+    # a second live source's schemas are offered in the layer step. A live
+    # source's `sql`/`powerbi` snapshot repo is kept as it was (it was never
+    # offered above): dropping it left `live_sources.<name>.repo` naming a repo
+    # that no longer existed, and the config the wizard wrote could not load.
+    chosen = {key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
+    extra_repos: dict[str, dict[str, object]] = {
+        key: {"path": repo.path, "include": list(repo.include), "exclude": list(repo.exclude)}
+        for key, repo in (existing.repos.items() if existing else [])
+        if (key not in ("sql", "powerbi") or key in live_repos) and key not in chosen
+    }
+
+    # Builds clean the output folders, so neither may sit inside (or hold) a
+    # source repo: the config refuses to load otherwise. Checked against every
+    # repo this run writes, including a kept one whose path was never asked.
+    active_paths: dict[str, str] = {key: str(repo["path"]) for key, repo in extra_repos.items()}
+    active_paths.update(
+        {key: path for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
     )
+    source_roots = {
+        key: (base_dir / Path(path).expanduser()).resolve() for key, path in sorted(active_paths.items())
+    }
+
+    def overlapping_repo(folder: Path) -> str | None:
+        return next((key for key, root in source_roots.items() if output_dirs_conflict(folder, root)), None)
+
+    output_default = existing.output.dir if existing else "./data-docs"
+    while True:
+        output_dir = (
+            io.text("output_dir", "Markdown output folder:", default=output_default).strip() or output_default
+        )
+        out_abs = (base_dir / Path(output_dir).expanduser()).resolve()
+        clash = overlapping_repo(out_abs)
+        if clash is None:
+            break
+        # A repo rooted at the config's folder holds './data-docs' too: then the
+        # hint (and the re-asked default) must not name the path just rejected.
+        fallback = "./data-docs"
+        if overlapping_repo((base_dir / Path(fallback).expanduser()).resolve()) is not None:
+            fallback = "../data-docs"
+        io.notice(
+            f"  x The markdown output folder can't be inside - or contain - a source repo\n"
+            f"    (it overlaps repo '{clash}' at {source_roots[clash]}). Each build cleans the\n"
+            f"    output folder. Try a sibling of the repos, like '{fallback}'."
+        )
+        output_default = fallback
 
     # Six settings almost every setup leaves alone (the HTML site folder,
     # folder-based layers, schemas to drop, and the site's logo and two
@@ -830,6 +917,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     # The HTML site is rebuilt by wiping its folder, so it must sit beside the
     # markdown dir, never inside it. Default to a sibling and reject a conflict.
     site_default = existing.output.site_dir if existing else _sibling_site(output_dir)
+    ask_site = advanced
     while True:
         site_dir = (
             (
@@ -840,24 +928,38 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
                 ).strip()
                 or site_default
             )
-            if advanced
+            if ask_site
             else site_default
         )
-        out_abs = (base_dir / Path(output_dir).expanduser()).resolve()
         site_abs = (base_dir / Path(site_dir).expanduser()).resolve()
-        if not output_dirs_conflict(out_abs, site_abs):
+        clash = overlapping_repo(site_abs)
+        if not output_dirs_conflict(out_abs, site_abs) and clash is None:
             break
-        if not advanced:
+        if not ask_site and site_dir != _sibling_site(output_dir):
             # Unasked, the saved site folder collides with the markdown folder
-            # just answered: take the sibling, which never collides.
+            # just answered: take the sibling, which almost never collides.
             site_default = _sibling_site(output_dir)
             continue
-        io.notice(
-            "  ✗ The HTML site folder can't be the same as — or inside — the markdown\n"
-            "    folder. Each build wipes the site folder, which would clobber your\n"
-            f"    markdown. Try a sibling like '{_sibling_site(output_dir)}'."
-        )
-        site_default = _sibling_site(output_dir)
+        # The sibling collides too (a markdown folder of '.' holds its own
+        # sibling): ask, rather than retry the same default forever.
+        ask_site = True
+        sibling = _sibling_site(output_dir)
+        sibling_abs = (base_dir / Path(sibling).expanduser()).resolve()
+        if output_dirs_conflict(out_abs, sibling_abs) or overlapping_repo(sibling_abs) is not None:
+            sibling = "../data-docs-site"
+        if clash is not None:
+            io.notice(
+                f"  x The HTML site folder can't be inside - or contain - a source repo (it\n"
+                f"    overlaps repo '{clash}' at {source_roots[clash]}). Each build wipes the\n"
+                f"    site folder. Try a folder beside the repos, like '{sibling}'."
+            )
+        else:
+            io.notice(
+                "  ✗ The HTML site folder can't be the same as — or inside — the markdown\n"
+                "    folder. Each build wipes the site folder, which would clobber your\n"
+                f"    markdown. Try a sibling like '{sibling}'."
+            )
+        site_default = sibling
 
     # --- what to document (folder allowlist), per repo ---
     sql_repo = existing.repos.get("sql") if existing else None
@@ -935,20 +1037,6 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     #     step later both confirm discovered facts instead of asking the user
     #     to type schema names from memory (issue #35) ---
     sql_dialect = existing.sql_dialect if existing else "tsql"
-    # The saved config's other repos (kept as they are below): scanned too, so
-    # a second live source's schemas are offered in the layer step.
-    # A live source writes its snapshot into the repo it names, and that repo may be
-    # called `sql` or `powerbi` (coop's setup names the live dev warehouse's folder
-    # `sql`). When this run chose no local source of that name, the repo is kept as it
-    # was: dropping it left `live_sources.<name>.repo` naming a repo that no longer
-    # existed, and the config the wizard wrote could not load.
-    chosen = {key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
-    live_repos = {live.repo for live in existing.live_sources.values()} if existing else set()
-    extra_repos: dict[str, dict[str, object]] = {
-        key: {"path": repo.path, "include": list(repo.include), "exclude": list(repo.exclude)}
-        for key, repo in (existing.repos.items() if existing else [])
-        if (key not in ("sql", "powerbi") or key in live_repos) and key not in chosen
-    }
     parsed = _scan_estate(
         io=io,
         base_dir=base_dir,
@@ -962,6 +1050,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         sql_dialect=sql_dialect,
         extra_repos=extra_repos,
         saved_repos=set(existing.repos) if existing is not None else None,
+        live_sources=(
+            {name: source.model_dump() for name, source in existing.live_sources.items()}
+            if existing
+            else None
+        ),
     )
 
     # --- medallion layers: assign by SCHEMA (the common case) ---
