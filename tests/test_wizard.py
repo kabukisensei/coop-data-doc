@@ -1648,6 +1648,7 @@ def test_live_only_layers_over_the_jsonl_transport(tmp_path: Path):
 # --- round 2: live SQL + local Power BI, scans, notices, saved schemas ---
 
 PBI_PATH_ID = "Power BI repo path — the folder with your semantic models and reports_path"
+SQL_PATH_ID = "SQL repo path — the folder with your procs, tables, views_path"
 
 
 def write_pbi_model(pbi: Path, model: str, table: str, schema: str) -> None:
@@ -2077,6 +2078,60 @@ def test_a_rejected_output_folder_is_not_offered_the_fallback_that_overlaps_too(
     rejected = [n for n in io.notices if "can't be inside - or contain - a source repo" in n]
     assert len(rejected) == 1 and "like '../data-docs'" in rejected[0] and "'./data-docs'" not in rejected[0]
     assert config.output.dir == "../out"
+
+
+def test_a_site_folder_overlapping_a_kept_live_repo_is_re_asked(tmp_path: Path):
+    # Advanced mode asks for the site folder: one inside the kept live `sql` repo
+    # (whose path was never asked in this run) is rejected and asked again.
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    io = ScriptedIO(
+        {
+            "local_sources": "none",
+            "advanced": True,
+            "site_dir": iter(["./sql", "../site"]),
+            "gold_layer": ["gold"],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert io.asked.count("site_dir") == 2
+    rejected = [
+        n for n in io.notices if "The HTML site folder can't be inside - or contain - a source repo" in n
+    ]
+    assert len(rejected) == 1 and "repo 'sql'" in rejected[0] and "like './docs-site'" in rejected[0]
+    assert not any("The HTML site folder can't be the same as" in n for n in io.notices)
+    assert config.output.site_dir == "../site" and Config.load(config_path).output.site_dir == "../site"
+    assert not any("Saved, but not runnable" in n for n in io.notices)
+
+
+def test_an_unasked_sibling_site_folder_overlapping_a_repo_asks_with_a_usable_hint(tmp_path: Path):
+    # Not advanced, so the site folder is the markdown folder's unasked sibling:
+    # when that sibling IS a source repo it is refused, asked once, and the hint
+    # names a folder beside the repos rather than the sibling again.
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "wh-site" / "Views").mkdir(parents=True)
+    (tmp_path / "wh-site" / "Views" / "gold.v.sql").write_text(
+        "CREATE VIEW gold.v AS SELECT 1 AS id;\n", encoding="utf-8"
+    )
+    io = ScriptedIO(
+        {
+            "local_sources": "sql",
+            SQL_PATH_ID: "../wh-site",
+            "output_dir": "../wh",
+            "site_dir": "../proj-site",
+            "SQL_folders": lambda choices: [c.value for c in choices],
+            "gold_layer": ["gold"],
+        }
+    )
+    config = wizard.run_setup(tmp_path / "proj" / "coop-data-doc.yml", io)
+    assert config is not None, io.notices
+    assert "advanced" in io.asked and io.asked.count("site_dir") == 1
+    assert config.output.site_dir == "../proj-site"
+    rejected = [
+        n for n in io.notices if "The HTML site folder can't be inside - or contain - a source repo" in n
+    ]
+    assert len(rejected) == 1 and "repo 'sql'" in rejected[0]
+    assert "'../data-docs-site'" in rejected[0] and "'../wh-site'" not in rejected[0]
 
 
 def test_live_sql_notices_name_what_is_still_awaited(tmp_path: Path):
