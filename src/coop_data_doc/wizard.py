@@ -852,10 +852,47 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             base_dir,
         )
 
-    output_default = existing.output.dir if existing else "./data-docs"
-    output_dir = (
-        io.text("output_dir", "Markdown output folder:", default=output_default).strip() or output_default
+    # The saved config's other repos (kept as they are below): scanned too, so
+    # a second live source's schemas are offered in the layer step. A live
+    # source's `sql`/`powerbi` snapshot repo is kept as it was (it was never
+    # offered above): dropping it left `live_sources.<name>.repo` naming a repo
+    # that no longer existed, and the config the wizard wrote could not load.
+    chosen = {key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
+    extra_repos: dict[str, dict[str, object]] = {
+        key: {"path": repo.path, "include": list(repo.include), "exclude": list(repo.exclude)}
+        for key, repo in (existing.repos.items() if existing else [])
+        if (key not in ("sql", "powerbi") or key in live_repos) and key not in chosen
+    }
+
+    # Builds clean the output folders, so neither may sit inside (or hold) a
+    # source repo: the config refuses to load otherwise. Checked against every
+    # repo this run writes, including a kept one whose path was never asked.
+    active_paths: dict[str, str] = {key: str(repo["path"]) for key, repo in extra_repos.items()}
+    active_paths.update(
+        {key: path for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
     )
+    source_roots = {
+        key: (base_dir / Path(path).expanduser()).resolve() for key, path in sorted(active_paths.items())
+    }
+
+    def overlapping_repo(folder: Path) -> str | None:
+        return next((key for key, root in source_roots.items() if output_dirs_conflict(folder, root)), None)
+
+    output_default = existing.output.dir if existing else "./data-docs"
+    while True:
+        output_dir = (
+            io.text("output_dir", "Markdown output folder:", default=output_default).strip() or output_default
+        )
+        out_abs = (base_dir / Path(output_dir).expanduser()).resolve()
+        clash = overlapping_repo(out_abs)
+        if clash is None:
+            break
+        io.notice(
+            f"  x The markdown output folder can't be inside - or contain - a source repo\n"
+            f"    (it overlaps repo '{clash}' at {source_roots[clash]}). Each build cleans the\n"
+            "    output folder. Try a sibling of the repos, like './data-docs'."
+        )
+        output_default = "./data-docs"
 
     # Six settings almost every setup leaves alone (the HTML site folder,
     # folder-based layers, schemas to drop, and the site's logo and two
@@ -873,6 +910,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     # The HTML site is rebuilt by wiping its folder, so it must sit beside the
     # markdown dir, never inside it. Default to a sibling and reject a conflict.
     site_default = existing.output.site_dir if existing else _sibling_site(output_dir)
+    ask_site = advanced
     while True:
         site_dir = (
             (
@@ -883,24 +921,38 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
                 ).strip()
                 or site_default
             )
-            if advanced
+            if ask_site
             else site_default
         )
-        out_abs = (base_dir / Path(output_dir).expanduser()).resolve()
         site_abs = (base_dir / Path(site_dir).expanduser()).resolve()
-        if not output_dirs_conflict(out_abs, site_abs):
+        clash = overlapping_repo(site_abs)
+        if not output_dirs_conflict(out_abs, site_abs) and clash is None:
             break
-        if not advanced:
+        if not ask_site and site_dir != _sibling_site(output_dir):
             # Unasked, the saved site folder collides with the markdown folder
-            # just answered: take the sibling, which never collides.
+            # just answered: take the sibling, which almost never collides.
             site_default = _sibling_site(output_dir)
             continue
-        io.notice(
-            "  ✗ The HTML site folder can't be the same as — or inside — the markdown\n"
-            "    folder. Each build wipes the site folder, which would clobber your\n"
-            f"    markdown. Try a sibling like '{_sibling_site(output_dir)}'."
-        )
-        site_default = _sibling_site(output_dir)
+        # The sibling collides too (a markdown folder of '.' holds its own
+        # sibling): ask, rather than retry the same default forever.
+        ask_site = True
+        sibling = _sibling_site(output_dir)
+        sibling_abs = (base_dir / Path(sibling).expanduser()).resolve()
+        if output_dirs_conflict(out_abs, sibling_abs) or overlapping_repo(sibling_abs) is not None:
+            sibling = "../data-docs-site"
+        if clash is not None:
+            io.notice(
+                f"  x The HTML site folder can't be inside - or contain - a source repo (it\n"
+                f"    overlaps repo '{clash}' at {source_roots[clash]}). Each build wipes the\n"
+                f"    site folder. Try a folder beside the repos, like '{sibling}'."
+            )
+        else:
+            io.notice(
+                "  ✗ The HTML site folder can't be the same as — or inside — the markdown\n"
+                "    folder. Each build wipes the site folder, which would clobber your\n"
+                f"    markdown. Try a sibling like '{sibling}'."
+            )
+        site_default = sibling
 
     # --- what to document (folder allowlist), per repo ---
     sql_repo = existing.repos.get("sql") if existing else None
@@ -978,17 +1030,6 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     #     step later both confirm discovered facts instead of asking the user
     #     to type schema names from memory (issue #35) ---
     sql_dialect = existing.sql_dialect if existing else "tsql"
-    # The saved config's other repos (kept as they are below): scanned too, so
-    # a second live source's schemas are offered in the layer step. A live
-    # source's `sql`/`powerbi` snapshot repo is kept as it was (it was never
-    # offered above): dropping it left `live_sources.<name>.repo` naming a repo
-    # that no longer existed, and the config the wizard wrote could not load.
-    chosen = {key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
-    extra_repos: dict[str, dict[str, object]] = {
-        key: {"path": repo.path, "include": list(repo.include), "exclude": list(repo.exclude)}
-        for key, repo in (existing.repos.items() if existing else [])
-        if (key not in ("sql", "powerbi") or key in live_repos) and key not in chosen
-    }
     parsed = _scan_estate(
         io=io,
         base_dir=base_dir,

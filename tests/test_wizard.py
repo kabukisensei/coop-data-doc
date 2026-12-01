@@ -1409,9 +1409,10 @@ def test_wizard_keeps_rare_settings_behind_one_question(tmp_path: Path, monkeypa
 class ScriptedIO(wizard_io.WizardIO):
     """WizardIO that answers by prompt id and records every id asked.
 
-    ``answers`` maps a prompt id to a value, or (for checkboxes) to a callable
-    taking the offered choices. Anything unscripted takes the prompt's default;
-    an unscripted checkbox keeps what is pre-checked (pressing Enter)."""
+    ``answers`` maps a prompt id to a value, to an iterator of values (one per
+    time the prompt is asked), or (for checkboxes) to a callable taking the
+    offered choices. Anything unscripted takes the prompt's default; an
+    unscripted checkbox keeps what is pre-checked (pressing Enter)."""
 
     def __init__(self, answers: dict | None = None):
         self.answers = answers or {}
@@ -1421,8 +1422,11 @@ class ScriptedIO(wizard_io.WizardIO):
         self.notices: list[str] = []
 
     def _get(self, prompt_id, default):
+        from collections.abc import Iterator
+
         self.asked.append(prompt_id)
-        return self.answers.get(prompt_id, default)
+        answer = self.answers.get(prompt_id, default)
+        return next(answer) if isinstance(answer, Iterator) else answer
 
     def text(self, prompt_id, message, default=""):
         return self._get(prompt_id, default)
@@ -1993,6 +1997,59 @@ def test_a_live_dev_sql_repo_is_the_sql_source_and_is_never_asked_about(tmp_path
     again = ScriptedIO()
     assert wizard.run_setup(config_path, again) is not None, again.notices
     assert b"\r" not in first and config_path.read_bytes() == first
+
+
+@pytest.mark.parametrize("bad", ["./sql", "./sql/docs", "."])
+def test_an_output_folder_overlapping_a_kept_live_repo_is_re_asked(tmp_path: Path, bad: str):
+    # The live `sql` repo's path is never asked in this run, so the user may not
+    # have it in mind: an output folder inside, equal to or holding it used to be
+    # saved as-is and the config then refused to load ("Saved, but not runnable").
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    io = ScriptedIO({"local_sources": "none", "output_dir": iter([bad, "./docs"]), "gold_layer": ["gold"]})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert io.asked.count("output_dir") == 2
+    assert config.output.dir == "./docs" and Config.load(config_path).output.dir == "./docs"
+    rejected = [n for n in io.notices if "can't be inside - or contain - a source repo" in n]
+    assert len(rejected) == 1 and "repo 'sql'" in rejected[0]
+    assert not any("Saved, but not runnable" in n for n in io.notices)
+
+
+def test_a_markdown_folder_whose_sibling_site_is_inside_it_asks_for_the_site_folder(tmp_path: Path):
+    # output_dir '.' (repos beside the config, so it overlaps none): the unasked
+    # sibling site folder './.-site' is INSIDE it, and the non-advanced fallback
+    # retried that same sibling forever. Now it asks once, with a usable hint.
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "sql-repo" / "Views").mkdir(parents=True)
+    (tmp_path / "sql-repo" / "Views" / "gold.v.sql").write_text(
+        "CREATE VIEW gold.v AS SELECT 1 AS id;\n", encoding="utf-8"
+    )
+    config_path = tmp_path / "proj" / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="Dot",
+            repos={"sql": {"path": "../sql-repo", "include": ["**/*.sql"], "exclude": []}},
+            mappings=[],
+            layers={},
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    io = ScriptedIO(
+        {
+            "local_sources": "sql",
+            "output_dir": ".",
+            "site_dir": "../proj-site",
+            "SQL_folders": lambda choices: [c.value for c in choices],
+            "gold_layer": ["gold"],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert "advanced" in io.asked and io.asked.count("site_dir") == 1
+    assert config.output.site_dir == "../proj-site"
+    hint = [n for n in io.notices if "The HTML site folder can't be the same as" in n]
+    assert len(hint) == 1 and "'../data-docs-site'" in hint[0] and "'.-site'" not in hint[0]
 
 
 def test_live_sql_notices_name_what_is_still_awaited(tmp_path: Path):
