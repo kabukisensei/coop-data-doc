@@ -2092,6 +2092,23 @@ def test_a_live_sources_powerbi_repo_is_never_offered_as_a_local_source(tmp_path
     assert not any(i.startswith("Power BI") for i in again.asked)
 
 
+def test_two_live_sources_dry_run_folds_a_cross_database_reference_before_the_layer_step(tmp_path: Path):
+    # A view in one live database reading `lhdb.dbo.orders` from the other: the
+    # dry-run scan must know the live sources, or the `lhdb.dbo` stub is offered
+    # as a schema to layer (a real build folds it into the lakehouse table).
+    config_path = make_live_snapshot_repos(tmp_path, {"wh": "sql", "lh": "powerbi"})
+    (tmp_path / "powerbi" / "Tables").mkdir()
+    (tmp_path / "powerbi" / "Tables" / "dbo.orders.sql").write_text(
+        "CREATE TABLE dbo.orders (id INT);\n", encoding="utf-8"
+    )
+    (tmp_path / "sql" / "Views" / "gold.v_orders.sql").write_text(
+        "CREATE VIEW gold.v_orders AS SELECT id FROM lh.dbo.orders;\n", encoding="utf-8"
+    )
+    io = ScriptedIO({"gold_layer": ["gold"]})
+    assert wizard.run_setup(config_path, io) is not None, io.notices
+    assert [c.value for c in io.choices["bronze_layer"]][:-1] == ["dbo", "gold", "powerbi_s", "sql_s"]
+
+
 def test_two_live_sources_owning_sql_and_powerbi_leave_only_discovery_mode(tmp_path: Path):
     config_path = make_live_snapshot_repos(tmp_path, {"wh": "sql", "lh": "powerbi"})
     io = ScriptedIO({"gold_layer": ["powerbi_s", "sql_s"]})

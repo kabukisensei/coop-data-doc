@@ -249,12 +249,15 @@ def _candidate_config(
     layers: dict[str, dict[str, list[str]]],
     ignore_schemas: list[str],
     extra_repos: dict[str, dict[str, object]] | None = None,
+    live_sources: dict[str, dict[str, object]] | None = None,
 ) -> Config:
     """A throwaway Config built from the wizard's in-flight answers (never
     written to disk), for dry-run scanning/linking. ``extra_repos`` are the
     saved config's other repos (a second live source's folder, say), which the
     wizard keeps but never asks about: the dry run must see them too, or the
-    layer step never offers their schemas."""
+    layer step never offers their schemas. ``live_sources`` are the saved live
+    sources: without them a cross-database reference between two live sources
+    stays a ``db.schema`` stub, which the layer step would offer as a schema."""
     repos: dict[str, dict[str, object]] | None = None
     if extra_repos:
         repos = {key: dict(repo) for key, repo in extra_repos.items()}
@@ -262,11 +265,22 @@ def _candidate_config(
             repos["sql"] = {"path": sql_path, "include": sql_include, "exclude": sql_exclude}
         if pbi_path is not None:
             repos["powerbi"] = {"path": pbi_path, "include": pbi_include, "exclude": pbi_exclude}
+    # Only the live sources whose repo this dry run has (a kept repo not on disk
+    # is left out of the scan, and the config refuses a repo-less live source).
+    scanned_repos = set(repos or ()) | {
+        key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path
+    }
+    live = {
+        name: dict(source)
+        for name, source in (live_sources or {}).items()
+        if source.get("repo") in scanned_repos
+    }
     rendered = render_config_yaml(
         project_name=project_name,
         sql_path=sql_path,
         pbi_path=pbi_path,
         repos=repos,
+        live_sources=live or None,
         mappings=mappings,
         layers=layers,
         ignore_schemas=ignore_schemas,
@@ -296,6 +310,7 @@ def _scan_estate(
     sql_dialect: str,
     extra_repos: dict[str, dict[str, object]] | None = None,
     saved_repos: set[str] | None = None,
+    live_sources: dict[str, dict[str, object]] | None = None,
 ) -> LineageGraph | None:
     """Parse the estate ONCE, before the layer and mapping questions, so both
     steps confirm discovered facts instead of asking for typed names (issue
@@ -349,6 +364,7 @@ def _scan_estate(
         layers={},
         ignore_schemas=[],
         extra_repos=extra_repos,
+        live_sources=live_sources,
     )
     try:
         parsed, _ = build_graph(
@@ -986,6 +1002,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         sql_dialect=sql_dialect,
         extra_repos=extra_repos,
         saved_repos=set(existing.repos) if existing is not None else None,
+        live_sources=(
+            {name: source.model_dump() for name, source in existing.live_sources.items()}
+            if existing
+            else None
+        ),
     )
 
     # --- medallion layers: assign by SCHEMA (the common case) ---
