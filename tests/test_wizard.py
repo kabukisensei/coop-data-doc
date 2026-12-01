@@ -1995,6 +1995,27 @@ def test_a_live_dev_sql_repo_is_the_sql_source_and_is_never_asked_about(tmp_path
     assert b"\r" not in first and config_path.read_bytes() == first
 
 
+def test_live_sql_notices_name_what_is_still_awaited(tmp_path: Path):
+    # With a snapshot on disk the layer step is promised; without one it is not
+    # (there is no layer step to show), and discovery mode awaits Power BI only.
+    import shutil
+
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    io = ScriptedIO({"local_sources": "none", "gold_layer": ["gold"]})
+    assert wizard.run_setup(config_path, io) is not None, io.notices
+    assert {"bronze_layer", "silver_layer", "gold_layer"} <= set(io.asked)
+    assert any("offered in the layer step below" in n for n in io.notices)
+    assert any("rerun setup when Power BI code becomes available" in n for n in io.notices)
+    assert not any("SQL or Power BI code" in n for n in io.notices)
+
+    shutil.rmtree(tmp_path / "sql")  # no snapshot taken yet
+    io = ScriptedIO({"local_sources": "none"})
+    wizard.run_setup(config_path, io)  # sql not on disk: saved, not runnable
+    assert not LAYER_PROMPTS & set(io.asked)
+    assert not any("layer step below" in n for n in io.notices)
+    assert any("Once `coop-data-doc snapshot` has written it" in n for n in io.notices)
+
+
 def test_a_live_dev_sql_repo_with_no_power_bi_repo_defaults_to_discovery_mode(tmp_path: Path):
     config_path = make_sql_live_snapshot_estate(tmp_path)
     saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))

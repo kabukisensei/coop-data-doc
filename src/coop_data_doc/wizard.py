@@ -767,10 +767,20 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     if live_local:
         repos_word = " and ".join(f"`{key}`" for key in ("sql", "powerbi") if key in live_local)
         plural = "s are" if len(live_local) > 1 else " is"
+        # The layer step below offers the snapshot's schemas only once a snapshot
+        # has been taken: promise it only when its folder is on disk.
+        snapshot_on_disk = all(
+            (base_dir / Path(existing.repos[key].path).expanduser()).resolve().is_dir() for key in live_local
+        )
         io.notice(
             f"\nSQL comes from the live dev database (its snapshot folder{plural} the {repos_word}"
-            f"\nrepo{'s' if len(live_local) > 1 else ''}), so only the other local sources are asked"
-            "\nabout. The schemas it holds are offered in the layer step below."
+            f"\nrepo{'s' if len(live_local) > 1 else ''}), so only the other local sources are asked about."
+            + (
+                "\nThe schemas it holds are offered in the layer step below."
+                if snapshot_on_disk
+                else "\nOnce `coop-data-doc snapshot` has written it, the schemas it holds are offered"
+                "\nin the layer step."
+            )
         )
         from_live = "(SQL from the live dev database)"
         source_choices = [
@@ -800,9 +810,16 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
             "setup later as more of the estate becomes available.\n"
         )
     else:
+        # With SQL from a live dev database only the other side is awaited.
+        awaited = (
+            " or ".join(
+                name for key, name in (("sql", "SQL"), ("powerbi", "Power BI")) if key not in live_local
+            )
+            or "more local"
+        )
         io.notice(
             "\nDiscovery mode selected: no local source is required. This creates a valid\n"
-            "starting config; rerun setup when SQL or Power BI code becomes available.\n"
+            f"starting config; rerun setup when {awaited} code becomes available.\n"
         )
     if "sql" in selected_sources:
         sql_path = _ask_repo_path(
