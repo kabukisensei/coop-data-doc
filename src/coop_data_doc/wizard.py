@@ -733,9 +733,23 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         or "Coop BI Estate"
     )
 
+    sources_by_mode: dict[str, set[str]] = {
+        "both": {"sql", "powerbi"},
+        "sql": {"sql"},
+        "powerbi": {"powerbi"},
+        "none": set(),
+    }
+    # A live dev database writes its snapshot into the repo it names, and that repo
+    # may be called `sql` or `powerbi` (coop's setup names the live dev warehouse's
+    # folder `sql`). Such a repo IS the SQL source: it is read as one (schemas to
+    # layers below), so it is never offered as a local folder and never dropped by
+    # the answer — offering it let a default rerun loop on its folder pick, and a
+    # typed Power BI folder repoint the snapshot repo.
+    live_repos = {live.repo for live in existing.live_sources.values()} if existing else set()
+    live_local = {"sql", "powerbi"} & live_repos
     # Local source is progressive, not a prerequisite. A new engagement may
     # begin with neither side, one side, or only a scoped portion of a repo.
-    prior_sources = set(existing.repos) if existing else {"sql", "powerbi"}
+    prior_sources = (set(existing.repos) if existing else {"sql", "powerbi"}) - live_local
     if {"sql", "powerbi"}.issubset(prior_sources):
         source_default = "both"
     elif "sql" in prior_sources:
@@ -750,23 +764,24 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         WizardChoice("Power BI models / reports only", value="powerbi"),
         WizardChoice("No local source yet — discovery mode", value="none"),
     ]
-    # A live dev database whose snapshot folder is the `sql` repo IS the SQL source:
-    # it is read as one (schemas to layers below), so it is never asked about as a
-    # local folder and never dropped by the answer.
-    live_sql = existing is not None and any(live.repo == "sql" for live in existing.live_sources.values())
-    if live_sql:
+    if live_local:
+        repos_word = " and ".join(f"`{key}`" for key in ("sql", "powerbi") if key in live_local)
+        plural = "s are" if len(live_local) > 1 else " is"
         io.notice(
-            "\nSQL comes from the live dev database (its snapshot folder is the `sql` repo),"
-            "\nso only the other local sources are asked about. The schemas it holds are"
-            "\noffered in the layer step below."
+            f"\nSQL comes from the live dev database (its snapshot folder{plural} the {repos_word}"
+            f"\nrepo{'s' if len(live_local) > 1 else ''}), so only the other local sources are asked"
+            "\nabout. The schemas it holds are offered in the layer step below."
         )
+        from_live = "(SQL from the live dev database)"
         source_choices = [
-            WizardChoice("Power BI models / reports (SQL from the live dev database)", value="powerbi"),
-            WizardChoice(
-                "No other local source yet — discovery mode (SQL from the live dev database)", value="none"
-            ),
+            WizardChoice(f"{label} {from_live}", value=value)
+            for label, value in (
+                ("SQL / warehouse code", "sql"),
+                ("Power BI models / reports", "powerbi"),
+                ("No other local source yet — discovery mode", "none"),
+            )
+            if not sources_by_mode[value] & live_local
         ]
-        source_default = "powerbi" if "powerbi" in prior_sources else "none"
     source_choices.sort(key=lambda choice: choice.value != source_default)
     source_mode = io.select(
         "local_sources",
@@ -774,12 +789,7 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         source_choices,
         default=source_default,
     )
-    selected_sources = {
-        "both": {"sql", "powerbi"},
-        "sql": {"sql"},
-        "powerbi": {"powerbi"},
-        "none": set(),
-    }[source_mode]
+    selected_sources = sources_by_mode[source_mode]
     sql_path: str | None = None
     pbi_path: str | None = None
     if selected_sources:
@@ -936,14 +946,11 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     #     to type schema names from memory (issue #35) ---
     sql_dialect = existing.sql_dialect if existing else "tsql"
     # The saved config's other repos (kept as they are below): scanned too, so
-    # a second live source's schemas are offered in the layer step.
-    # A live source writes its snapshot into the repo it names, and that repo may be
-    # called `sql` or `powerbi` (coop's setup names the live dev warehouse's folder
-    # `sql`). When this run chose no local source of that name, the repo is kept as it
-    # was: dropping it left `live_sources.<name>.repo` naming a repo that no longer
-    # existed, and the config the wizard wrote could not load.
+    # a second live source's schemas are offered in the layer step. A live
+    # source's `sql`/`powerbi` snapshot repo is kept as it was (it was never
+    # offered above): dropping it left `live_sources.<name>.repo` naming a repo
+    # that no longer existed, and the config the wizard wrote could not load.
     chosen = {key for key, path in (("sql", sql_path), ("powerbi", pbi_path)) if path is not None}
-    live_repos = {live.repo for live in existing.live_sources.values()} if existing else set()
     extra_repos: dict[str, dict[str, object]] = {
         key: {"path": repo.path, "include": list(repo.include), "exclude": list(repo.exclude)}
         for key, repo in (existing.repos.items() if existing else [])

@@ -1932,17 +1932,20 @@ def make_sql_live_snapshot_estate(tmp_path: Path) -> Path:
     return config_path
 
 
-@pytest.mark.parametrize("mode", ["powerbi", "none"])
-def test_a_live_sources_sql_repo_survives_a_setup_that_names_no_local_sql(tmp_path: Path, mode: str):
+@pytest.mark.parametrize(("mode", "repos"), [("powerbi", ["powerbi", "sql"]), ("none", ["sql"])])
+def test_a_live_sources_sql_repo_survives_a_setup_that_names_no_local_sql(
+    tmp_path: Path, mode: str, repos: list[str]
+):
     # "Power BI only" (or discovery mode) on a live-snapshot estate: the `sql` repo is
     # the live source's snapshot folder. Dropping it left live_sources.dev.repo naming
     # a repo that was gone, and the config it wrote could not load.
     config_path = make_sql_live_snapshot_estate(tmp_path)
-    io = ScriptedIO({"local_sources": mode, "add_mapping": False, "gold_layer": ["gold"]})
+    io = ScriptedIO({"local_sources": mode, "gold_layer": ["gold"]})
     config = wizard.run_setup(config_path, io)
     assert config is not None, io.notices
     assert not any("Saved, but not runnable" in n for n in io.notices)
-    assert "sql" in config.repos and config.repos["sql"].path == "./sql"
+    assert sorted(config.repos) == repos  # the plain powerbi repo IS dropped in discovery mode
+    assert config.repos["sql"].path == "./sql"
     assert config.live_sources["dev"].repo == "sql"
     # and what is on disk loads on its own
     assert Config.load(config_path).live_sources["dev"].repo == "sql"
@@ -1974,7 +1977,7 @@ def test_a_live_dev_sql_repo_is_the_sql_source_and_is_never_asked_about(tmp_path
     # The live dev database is the SQL source: setup does not offer "SQL" as a local
     # folder, reads the snapshot's schemas for the layer step, and keeps the repo.
     config_path = make_sql_live_snapshot_estate(tmp_path)
-    io = ScriptedIO({"add_mapping": False, "gold_layer": ["gold"]})
+    io = ScriptedIO({"gold_layer": ["gold"]})
     config = wizard.run_setup(config_path, io)
     assert config is not None, io.notices
     assert [c.value for c in io.choices_for_select["local_sources"]] == ["powerbi", "none"]
@@ -1984,3 +1987,103 @@ def test_a_live_dev_sql_repo_is_the_sql_source_and_is_never_asked_about(tmp_path
     assert config.layers["gold"].schemas == ["gold"]
     assert config.repos["sql"].path == "./sql" and config.live_sources["dev"].repo == "sql"
     assert sorted(config.repos) == ["powerbi", "sql"]
+
+    # a rerun on every default asks nothing new and writes the same bytes (LF only)
+    first = config_path.read_bytes()
+    again = ScriptedIO()
+    assert wizard.run_setup(config_path, again) is not None, again.notices
+    assert b"\r" not in first and config_path.read_bytes() == first
+
+
+def test_a_live_dev_sql_repo_with_no_power_bi_repo_defaults_to_discovery_mode(tmp_path: Path):
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    del saved["repos"]["powerbi"]
+    config_path.write_text(yaml.safe_dump(saved), encoding="utf-8", newline="\n")
+    io = ScriptedIO({"gold_layer": ["gold"]})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert [c.value for c in io.choices_for_select["local_sources"]] == ["none", "powerbi"]
+    assert sorted(config.repos) == ["sql"] and config.live_sources["dev"].repo == "sql"
+
+
+def make_live_snapshot_repos(tmp_path: Path, live_repos: dict[str, str], **repos: str) -> Path:
+    """An estate whose live sources snapshot into the repos ``live_repos`` names
+    (``{live source name: repo key}``); every repo holds one SQL view in a schema
+    named after it, and the rest of ``repos`` are plain local folders."""
+    all_repos = {**repos, **{repo: f"./{repo}" for repo in live_repos.values()}}
+    for key, path in all_repos.items():
+        (tmp_path / path / "Views").mkdir(parents=True)
+        (tmp_path / path / "Views" / f"{key}_s.v.sql").write_text(
+            f"CREATE VIEW {key}_s.v AS SELECT 1 AS id;\n", encoding="utf-8"
+        )
+    config_path = tmp_path / "coop-data-doc.yml"
+    config_path.write_text(
+        render_config_yaml(
+            project_name="Live Repos",
+            repos={
+                key: {"path": path, "include": ["**/*.sql"], "exclude": []} for key, path in all_repos.items()
+            },
+            mappings=[],
+            layers={},
+            live_sources={
+                name: {"server": "host.example", "database": name, "repo": repo, "environment": "dev"}
+                for name, repo in live_repos.items()
+            },
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return config_path
+
+
+def test_a_live_sources_powerbi_repo_is_never_offered_as_a_local_source(tmp_path: Path):
+    # A live source may snapshot into a repo called `powerbi`. Offered as the local
+    # Power BI folder, a default run looped on its folder pick (nothing pre-checked
+    # over a snapshot's Tables/Views), and a typed Power BI folder repointed the
+    # snapshot repo while the live source still named it.
+    config_path = make_live_snapshot_repos(tmp_path, {"dev": "powerbi"}, sql="./sql-repo")
+    (tmp_path / "real-pbi").mkdir()
+    io = ScriptedIO(
+        {
+            PBI_PATH_ID: "./real-pbi",
+            "Power BI_folders": lambda choices: [c.value for c in choices],
+            "SQL_folders": lambda choices: [c.value for c in choices],
+            "gold_layer": ["sql_s", "powerbi_s"],
+        }
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert [c.value for c in io.choices_for_select["local_sources"]] == ["sql", "none"]
+    assert not any(i.startswith("Power BI") for i in io.asked)
+    assert "powerbi_s" in [c.value for c in io.choices["gold_layer"]]  # the snapshot was scanned
+    assert config.repos["powerbi"].path == "./powerbi" and config.live_sources["dev"].repo == "powerbi"
+    assert sorted(config.repos) == ["powerbi", "sql"]
+    assert "coverage_powerbi" not in io.asked
+
+    # discovery mode keeps the snapshot repo, and a default rerun stays in it
+    io = ScriptedIO({"local_sources": "none"})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None and sorted(config.repos) == ["powerbi"], io.notices
+    again = ScriptedIO()
+    assert wizard.run_setup(config_path, again) is not None, again.notices
+    assert again.choices_for_select["local_sources"][0].value == "none"
+    assert not any(i.startswith("Power BI") for i in again.asked)
+
+
+def test_two_live_sources_owning_sql_and_powerbi_leave_only_discovery_mode(tmp_path: Path):
+    config_path = make_live_snapshot_repos(tmp_path, {"wh": "sql", "lh": "powerbi"})
+    io = ScriptedIO({"gold_layer": ["powerbi_s", "sql_s"]})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert [c.value for c in io.choices_for_select["local_sources"]] == ["none"]
+    assert not any(i.startswith(("SQL", "Power BI")) for i in io.asked)
+    assert [c.value for c in io.choices["gold_layer"]][:-1] == ["powerbi_s", "sql_s"]
+    assert sorted(config.repos) == ["powerbi", "sql"]
+    assert {name: live.repo for name, live in config.live_sources.items()} == {"wh": "sql", "lh": "powerbi"}
+    assert config.include_schemas == ["powerbi_s", "sql_s"]
+
+    first = config_path.read_bytes()
+    again = ScriptedIO()
+    assert wizard.run_setup(config_path, again) is not None, again.notices
+    assert b"\r" not in first and config_path.read_bytes() == first
