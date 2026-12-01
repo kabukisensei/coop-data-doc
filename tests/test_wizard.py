@@ -2182,3 +2182,44 @@ def test_two_live_sources_owning_sql_and_powerbi_leave_only_discovery_mode(tmp_p
     again = ScriptedIO()
     assert wizard.run_setup(config_path, again) is not None, again.notices
     assert b"\r" not in first and config_path.read_bytes() == first
+
+
+def test_two_live_sources_over_jsonl_offer_discovery_mode_only(tmp_path: Path):
+    import io as _io
+    import json
+
+    config_path = make_live_snapshot_repos(tmp_path, {"wh": "sql", "lh": "powerbi"})
+    answers = [
+        ("project_name", ""),
+        ("local_sources", "none"),
+        ("output_dir", ""),
+        ("advanced", False),
+        ("bronze_layer", []),
+        ("silver_layer", ["sql_s"]),
+        ("gold_layer", ["powerbi_s"]),
+    ]
+    stdin = _io.StringIO("".join(json.dumps({"id": i, "answer": a}) + "\n" for i, a in answers))
+    stdout = _io.StringIO()
+    config = wizard.run_setup(config_path, wizard_io.JsonlWizardIO(stdin, stdout))
+    assert config is not None
+    prompts = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    asked = [p["id"] for p in prompts if p.get("type") not in ("hello", "notice", "progress")]
+    assert asked == [i for i, _ in answers]
+    sources = next(p for p in prompts if p.get("id") == "local_sources")
+    assert [c["value"] for c in sources["choices"]] == ["none"]
+    assert sorted(config.repos) == ["powerbi", "sql"] and sorted(config.live_sources) == ["lh", "wh"]
+
+
+def test_advanced_setup_on_a_live_sql_estate_asks_drop_schemas_but_not_folder_layers(tmp_path: Path):
+    # The drop step follows the schema step (asked from the snapshot); folder
+    # layers need a local sql repo, so they are not asked and the saved ones stay.
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    saved["layers"] = {"gold": {"schemas": [], "paths": ["**/Gold/**"]}}
+    config_path.write_text(yaml.safe_dump(saved), encoding="utf-8", newline="\n")
+    io = ScriptedIO({"local_sources": "none", "advanced": True, "gold_layer": ["gold"], "csv": "staging"})
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert "csv" in io.asked and "layer_paths" not in io.asked
+    assert config.ignore_schemas == ["staging"]
+    assert (config.layers["gold"].schemas, config.layers["gold"].paths) == (["gold"], ["**/Gold/**"])
