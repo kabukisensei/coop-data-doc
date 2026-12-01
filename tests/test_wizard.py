@@ -2134,6 +2134,36 @@ def test_an_unasked_sibling_site_folder_overlapping_a_repo_asks_with_a_usable_hi
     assert "'../data-docs-site'" in rejected[0] and "'../wh-site'" not in rejected[0]
 
 
+def test_two_live_sources_with_one_snapshot_on_disk_still_promise_the_layer_step(tmp_path: Path):
+    # Only the warehouse has been snapshotted: the dry run scans it and the layer
+    # step runs, so the notice must say so (it said "Once snapshot has written
+    # it"), and with two snapshot repos the pronoun is plural.
+    import shutil
+
+    config_path = make_live_snapshot_repos(tmp_path, {"wh": "sql", "lh": "powerbi"})
+    io = ScriptedIO({"gold_layer": ["sql_s"]})
+    assert wizard.run_setup(config_path, io) is not None, io.notices
+    live = [n for n in io.notices if "SQL comes from the live dev database" in n]
+    assert len(live) == 1 and "The schemas they hold are offered in the layer step below." in live[0]
+    assert "it holds" not in live[0]
+
+    shutil.rmtree(tmp_path / "powerbi")  # the lakehouse: no snapshot yet
+    io = ScriptedIO({"gold_layer": ["sql_s"]})
+    wizard.run_setup(config_path, io)  # powerbi not on disk: saved, not runnable
+    assert {"bronze_layer", "silver_layer", "gold_layer"} <= set(io.asked)
+    live = [n for n in io.notices if "SQL comes from the live dev database" in n]
+    assert len(live) == 1 and "The schemas they hold are offered in the layer step below." in live[0]
+    assert "Once `coop-data-doc snapshot`" not in live[0]
+
+    shutil.rmtree(tmp_path / "sql")  # neither snapshot taken
+    io = ScriptedIO()
+    wizard.run_setup(config_path, io)
+    assert not LAYER_PROMPTS & set(io.asked)
+    live = [n for n in io.notices if "SQL comes from the live dev database" in n]
+    assert len(live) == 1 and "written them, the schemas they hold are offered" in live[0]
+    assert "layer step below" not in live[0] and " it" not in live[0].split("asked about.")[1]
+
+
 def test_live_sql_notices_name_what_is_still_awaited(tmp_path: Path):
     # With a snapshot on disk the layer step is promised; without one it is not
     # (there is no layer step to show), and discovery mode awaits Power BI only.

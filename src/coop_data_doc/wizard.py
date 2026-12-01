@@ -783,18 +783,20 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
     if live_local:
         repos_word = " and ".join(f"`{key}`" for key in ("sql", "powerbi") if key in live_local)
         plural = "s are" if len(live_local) > 1 else " is"
+        they, them = ("they", "them") if len(live_local) > 1 else ("it", "it")
         # The layer step below offers the snapshot's schemas only once a snapshot
-        # has been taken: promise it only when its folder is on disk.
-        snapshot_on_disk = all(
+        # has been taken: promise it only when a folder is on disk (the dry run
+        # scans every snapshot repo that is, so one of two is enough).
+        snapshot_on_disk = any(
             (base_dir / Path(existing.repos[key].path).expanduser()).resolve().is_dir() for key in live_local
         )
         io.notice(
             f"\nSQL comes from the live dev database (its snapshot folder{plural} the {repos_word}"
             f"\nrepo{'s' if len(live_local) > 1 else ''}), so only the other local sources are asked about."
             + (
-                "\nThe schemas it holds are offered in the layer step below."
+                f"\nThe schemas {they} hold are offered in the layer step below."
                 if snapshot_on_disk
-                else "\nOnce `coop-data-doc snapshot` has written it, the schemas it holds are offered"
+                else f"\nOnce `coop-data-doc snapshot` has written {them}, the schemas {they} hold are offered"
                 "\nin the layer step."
             )
         )
