@@ -2052,6 +2052,33 @@ def test_a_markdown_folder_whose_sibling_site_is_inside_it_asks_for_the_site_fol
     assert len(hint) == 1 and "'../data-docs-site'" in hint[0] and "'.-site'" not in hint[0]
 
 
+def test_a_rejected_output_folder_is_not_offered_the_fallback_that_overlaps_too(tmp_path: Path):
+    # The kept live `sql` repo is the config's own folder ('.'), so './data-docs'
+    # is inside it: the hint and the re-asked default used to name exactly that.
+    config_path = make_sql_live_snapshot_estate(tmp_path)
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    saved["repos"]["sql"]["path"] = "."
+    saved["output"] = {"dir": "../docs", "site_dir": "../docs-site"}
+    config_path.write_text(yaml.safe_dump(saved), encoding="utf-8", newline="\n")
+    defaults: list[str] = []
+
+    class DefaultRecordingIO(ScriptedIO):
+        def text(self, prompt_id, message, default=""):
+            if prompt_id == "output_dir":
+                defaults.append(default)
+            return super().text(prompt_id, message, default)
+
+    io = DefaultRecordingIO(
+        {"local_sources": "none", "output_dir": iter(["./data-docs", "../out"]), "gold_layer": ["gold"]}
+    )
+    config = wizard.run_setup(config_path, io)
+    assert config is not None, io.notices
+    assert io.asked.count("output_dir") == 2 and defaults == ["../docs", "../data-docs"]
+    rejected = [n for n in io.notices if "can't be inside - or contain - a source repo" in n]
+    assert len(rejected) == 1 and "like '../data-docs'" in rejected[0] and "'./data-docs'" not in rejected[0]
+    assert config.output.dir == "../out"
+
+
 def test_live_sql_notices_name_what_is_still_awaited(tmp_path: Path):
     # With a snapshot on disk the layer step is promised; without one it is not
     # (there is no layer step to show), and discovery mode awaits Power BI only.

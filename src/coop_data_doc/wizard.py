@@ -887,12 +887,17 @@ def run_setup(config_path: Path, io: WizardIO | None = None) -> Config | None:
         clash = overlapping_repo(out_abs)
         if clash is None:
             break
+        # A repo rooted at the config's folder holds './data-docs' too: then the
+        # hint (and the re-asked default) must not name the path just rejected.
+        fallback = "./data-docs"
+        if overlapping_repo((base_dir / Path(fallback).expanduser()).resolve()) is not None:
+            fallback = "../data-docs"
         io.notice(
             f"  x The markdown output folder can't be inside - or contain - a source repo\n"
             f"    (it overlaps repo '{clash}' at {source_roots[clash]}). Each build cleans the\n"
-            "    output folder. Try a sibling of the repos, like './data-docs'."
+            f"    output folder. Try a sibling of the repos, like '{fallback}'."
         )
-        output_default = "./data-docs"
+        output_default = fallback
 
     # Six settings almost every setup leaves alone (the HTML site folder,
     # folder-based layers, schemas to drop, and the site's logo and two
