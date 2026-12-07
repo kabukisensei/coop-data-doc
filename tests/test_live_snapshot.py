@@ -815,3 +815,220 @@ def test_snapshot_is_of_compares_trimmed_names_in_any_case_and_needs_both(manife
     from coop_data_doc.coverage import snapshot_is_of
 
     assert snapshot_is_of(manifest, "wh.example", "Coop Dev") is matches
+
+
+# --------------------------------------------------------------------------
+# issue #137: an object the read listed but could not read is an omission, not a
+# deletion. The manifest's `unread` is what a later, separate run has to go on.
+# --------------------------------------------------------------------------
+
+ESTATE_OBJECTS = [*OBJECTS[:2], (9, "dbo", "v_region", "V ")]
+ESTATE_MODULES = [MODULES[0], (9, "CREATE VIEW dbo.v_region AS SELECT region FROM silver.customers;")]
+ESTATE_DEPENDENCIES = [DEPENDENCIES[0], ("dbo", "v_region", "V ", "silver", "customers", "U ", None, None)]
+UNREAD_VIEW = {"schema": "dbo", "name": "v_region", "type": "view", "why": "no definition visible"}
+UNREAD_FILE = "Views/dbo.v_region.sql"
+
+
+def estate(tmp_path: Path, extra: str = "") -> Path:
+    """A live warehouse and the model that loads it, both declared complete."""
+    tables = tmp_path / "pbi" / "Sales.SemanticModel" / "definition" / "tables"
+    tables.mkdir(parents=True)
+    (tables / "Customers.tmdl").write_text(
+        """table Customers
+    column customer_id
+        dataType: int64
+    partition Customers = m
+        source =
+            let
+                Source = Sql.Database("server", "db"),
+                Data = Source{[Schema="sales",Item="dim_customer"]}[Data]
+            in Data
+""",
+        encoding="utf-8",
+    )
+    config_path = workspace(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    text = text.replace("live_sources:", "  powerbi:\n    path: ./pbi\nlive_sources:")
+    text += (
+        "coverage:\n"
+        "  warehouse: {state: complete, scope: dev warehouse}\n"
+        "  sql: {state: complete, scope: dev warehouse}\n"
+        "  powerbi: {state: complete, scope: the model}\n"
+    )
+    config_path.write_text(text + extra, encoding="utf-8")
+    return config_path
+
+
+def whole_read() -> FakeConnection:
+    return FakeConnection(objects=ESTATE_OBJECTS, modules=ESTATE_MODULES, dependencies=ESTATE_DEPENDENCIES)
+
+
+def partial_read() -> FakeConnection:
+    """The same listing; this sign-in no longer sees one view's definition."""
+    return FakeConnection(
+        objects=ESTATE_OBJECTS, modules=[MODULES[0], (9, None)], dependencies=ESTATE_DEPENDENCIES
+    )
+
+
+def evidence(config_path: Path):
+    from coop_data_doc.coverage import evidence_summary
+
+    graph, _, warnings = run_pipeline(Config.load(config_path), interactive=False)
+    return graph, evidence_summary(graph), [w for w in warnings if w.category == "snapshot_object_unread"]
+
+
+def test_an_unread_object_is_not_a_complete_read_in_a_later_build_or_check(tmp_path: Path):
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    graph, summary, unread = evidence(config_path)
+    assert (graph.coverage["observed"], summary["complete"], unread) == ("scanned", True, [])
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    docs = tmp_path / "data-docs"
+    published = {p.relative_to(docs).as_posix(): p.read_bytes() for p in docs.rglob("*") if p.is_file()}
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+
+    # The next day's read still lists the view but gets no definition for it.
+    result = take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    folder = tmp_path / "live" / "warehouse"
+    assert result.unread == [UNREAD_VIEW] and not (folder / UNREAD_FILE).exists()
+    assert live.read_manifest(folder)["taken_at"] == "2026-11-25T06:00:00Z"
+
+    # Every later run reads the omission from the manifest: no snapshot ran here.
+    graph, summary, unread = evidence(config_path)
+    assert [(w.file, w.category) for w in unread] == [(UNREAD_FILE, "snapshot_object_unread")]
+    assert "view dbo.v_region" in unread[0].message and "no definition visible" in unread[0].message
+    assert graph.coverage["observed"] == "degraded"
+    assert graph.coverage["sources"]["warehouse"]["live_snapshot_unread"] == [
+        {**UNREAD_VIEW, "file": UNREAD_FILE}
+    ]
+    assert summary["complete"] is False and summary["state"] != "complete"
+
+    rejected = f"snapshot_object_unread: {UNREAD_FILE}"
+    for args in (["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"scan rejected: {rejected}" in result.output, result.output
+    for args in (["check"], ["check", "--lenient"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"check: {rejected}" in result.output, result.output
+    # The previous docs stay as published: the view is not dropped as if deleted,
+    # and they still give the day of the read they describe, not the partial one.
+    assert {
+        p.relative_to(docs).as_posix(): p.read_bytes() for p in docs.rglob("*") if p.is_file()
+    } == published
+    index = published["index.md"].decode("utf-8")
+    assert "read from the dev database on 2026-11-24" in index and "2026-11-25" not in index
+
+
+def test_snapshot_build_warns_at_once_and_keeps_the_previous_docs(tmp_path: Path, monkeypatch):
+    estate(tmp_path)
+    monkeypatch.setattr(live, "open_connection", lambda source: whole_read())
+    assert run(["snapshot", "--build"], tmp_path).exit_code == 0
+    before = (tmp_path / "data-docs" / "graph.json").read_bytes()
+
+    monkeypatch.setattr(live, "open_connection", lambda source: partial_read())
+    result = run(["snapshot", "--build"], tmp_path)
+    assert (
+        "warning: view dbo.v_region is not documented: no definition visible to this sign-in."
+        in result.output
+    )
+    assert result.exit_code == 2, result.output
+    assert f"scan rejected: snapshot_object_unread: {UNREAD_FILE}" in result.output
+    assert (tmp_path / "data-docs" / "graph.json").read_bytes() == before
+    # without --build the snapshot itself is done: its warnings never change the exit code
+    assert run(["snapshot"], tmp_path).exit_code == 0
+
+
+def test_an_object_that_is_readable_again_clears_the_omission(tmp_path: Path):
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+
+    take(config_path, whole_read(), now=NOW + timedelta(days=2))
+    graph, summary, unread = evidence(config_path)
+    assert (graph.coverage["observed"], summary["complete"], unread) == ("scanned", True, [])
+    assert "live_snapshot_unread" not in graph.coverage["sources"]["warehouse"]
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    published = json.loads((tmp_path / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    assert "view:dbo.v_region" in published["nodes"]
+    assert published["coverage"]["sources"]["warehouse"]["live_snapshot"] == "2026-11-26"
+    assert run(["check"], tmp_path).exit_code == 0
+
+
+def test_an_object_dropped_from_the_database_is_a_deletion_not_an_omission(tmp_path: Path):
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    page = next((tmp_path / "data-docs").rglob("*v_region*.md"))
+
+    # A complete read of a database that no longer has the view.
+    dropped = FakeConnection(
+        objects=ESTATE_OBJECTS[:2], modules=ESTATE_MODULES[:1], dependencies=ESTATE_DEPENDENCIES[:1]
+    )
+    result = take(config_path, dropped, now=NOW + timedelta(days=1))
+    assert (result.removed, result.unread) == (1, [])
+    graph, summary, unread = evidence(config_path)
+    assert (graph.coverage["observed"], summary["complete"], unread) == ("scanned", True, [])
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    published = json.loads((tmp_path / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    assert "view:dbo.v_region" not in published["nodes"] and not page.exists()
+    assert "view:sales.dim_customer" in published["nodes"]
+    assert run(["check"], tmp_path).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("ignore_schemas: [dbo]\n", None),
+        ("include_schemas: [silver, sales]\n", None),
+        (None, ('include: ["**/*.sql"]', 'include: ["**/*.sql"]\n    exclude: ["Views/dbo.v_region.sql"]')),
+        (None, ('include: ["**/*.sql"]', 'include: ["Tables/**/*.sql", "Views/sales.*.sql"]')),
+        (None, ("database: Dev Warehouse", "database: Another Warehouse")),
+    ],
+    ids=["ignored schema", "schema not included", "file excluded", "file not included", "not this database"],
+)
+def test_an_unread_object_outside_what_is_documented_is_not_an_omission(tmp_path: Path, edit):
+    from coop_data_doc.coverage import snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, partial_read())
+    assert snapshot_omissions(Config.load(config_path)) == {
+        "warehouse": [{**UNREAD_VIEW, "file": UNREAD_FILE}]
+    }
+    appended, replaced = edit
+    text = config_path.read_text(encoding="utf-8") + (appended or "")
+    if replaced:
+        assert replaced[0] in text
+        text = text.replace(*replaced)
+    config_path.write_text(text, encoding="utf-8")
+    config = Config.load(config_path)
+    assert snapshot_omissions(config) == {}
+    graph, _, warnings = run_pipeline(config, interactive=False)
+    assert graph.coverage["observed"] == "scanned"
+    assert not [w for w in warnings if w.category == "snapshot_object_unread"]
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+
+
+def test_the_files_that_were_read_still_parse_beside_an_unread_object(tmp_path: Path):
+    """The setup wizard reads its schema choices from this graph."""
+    from coop_data_doc.cli import build_graph
+
+    config_path = estate(tmp_path)
+    take(config_path, partial_read())
+    graph, warnings = build_graph(Config.load(config_path))
+    assert {"gold_table:silver.customers", "view:sales.dim_customer"} <= set(graph.nodes)
+    assert [w.category for w in warnings if w.file == UNREAD_FILE] == ["snapshot_object_unread"]
+    assert graph.coverage["observed"] == "degraded"
+
+
+def test_the_offline_name_of_an_unread_objects_file_is_the_snapshots(tmp_path: Path):
+    from coop_data_doc import coverage
+
+    assert coverage._SNAPSHOT_MANIFEST == live.MANIFEST
+    assert {word: folder for folder, word in live._TYPES.values()} == coverage._SNAPSHOT_FOLDERS
+    names = ["orders", "ends.", "naïve %", "a/b\\c", 'q"<>:|?*', "tab\there", "trailing ", "Ünï.cödé"]
+    for code, (_, word) in live._TYPES.items():
+        for schema in names:
+            for name in names:
+                assert coverage._snapshot_file(schema, name, word) == live.relative_path(schema, name, code)

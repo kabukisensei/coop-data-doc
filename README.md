@@ -439,6 +439,10 @@ coop-data-doc snapshot --if-older-than 7 --build   # the same, at most once a we
 - **Reported, not guessed:** an object whose definition this sign-in cannot see (no
   `VIEW DEFINITION`, or encrypted) is left out and named in the output, and so is a
   module renamed with `sp_rename`, whose stored text still declares the old name.
+  An object left out is still in the database, so it is not treated as deleted: every
+  later `build` or `check` reports it (`snapshot_object_unread`) and keeps the
+  previously published docs (exit 2) until a snapshot reads it again, or until you
+  leave it out of what is documented (the repo's `exclude`, `ignore_schemas`).
 
 - **A Warehouse and a Lakehouse:** give each its own repo folder and live source (a
   Lakehouse's SQL analytics endpoint lists its tables like any database). A view that

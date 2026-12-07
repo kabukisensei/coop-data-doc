@@ -7,17 +7,33 @@ import re
 from pathlib import Path
 
 from coop_data_doc.config import Config, ParseWarning
-from coop_data_doc.crawler import FileInventory, FileKind
-from coop_data_doc.graph.model import LineageGraph, Node
+from coop_data_doc.crawler import FileInventory, FileKind, _matches
+from coop_data_doc.graph.model import LineageGraph, Node, NodeType
+from coop_data_doc.layering import prune_schemas
+
+# An object a live snapshot listed but could not read (the manifest's `unread`).
+SNAPSHOT_UNREAD = "snapshot_object_unread"
 
 # These omissions can remove previously documented objects. Refuse publication
 # even in non-strict mode, rather than interpret inaccessible source as deletion.
-OMISSION_CATEGORIES = frozenset({"crawl_incomplete", "file_unreadable", "file_too_large", "symlink_escape"})
+OMISSION_CATEGORIES = frozenset(
+    {"crawl_incomplete", "file_unreadable", "file_too_large", "symlink_escape", SNAPSHOT_UNREAD}
+)
 
 # The manifest `snapshot` leaves in a live source's folder. Named here, not imported:
 # the offline pipeline never loads the database-connected module.
 _SNAPSHOT_MANIFEST = ".coop-data-doc-snapshot.json"
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Where `snapshot` writes each kind of object, and its file-name escape (%XX per
+# UTF-8 byte). Named here for the same reason; a test holds both to live.py's.
+_SNAPSHOT_FOLDERS = {
+    "table": "Tables",
+    "view": "Views",
+    "procedure": "Stored Procedures",
+    "function": "Functions",
+    "trigger": "Triggers",
+}
+_UNSAFE = frozenset('<>:"/\\|?*%') | {chr(c) for c in range(32)}
 
 
 def snapshot_is_of(manifest: object, server: str, database: str) -> bool:
@@ -69,9 +85,114 @@ def live_snapshot_days(config: Config) -> dict[str, str]:
     return days
 
 
+def _snapshot_file(schema: str, name: str, kind: str) -> str:
+    """The file `snapshot` writes an object to, relative to the source's folder."""
+
+    def encode(part: str, dot: bool) -> str:
+        encoded = "".join(
+            "".join(f"%{b:02X}" for b in ch.encode("utf-8")) if ch in _UNSAFE or (dot and ch == ".") else ch
+            for ch in part
+        )
+        if encoded.endswith((" ", ".")):
+            encoded = encoded[:-1] + f"%{ord(encoded[-1]):02X}"
+        return encoded
+
+    file = f"{encode(schema, True)}.{encode(name, False)}.sql"
+    folder = _SNAPSHOT_FOLDERS.get(kind)
+    return f"{folder}/{file}" if folder else file
+
+
+def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
+    """Objects each live source's last read listed but could not read, by repo key.
+
+    The manifest's ``unread`` entries (the sign-in saw no definition or no columns,
+    or two names differ only by case), each with the ``file`` it would be in. Such
+    an object has no file, so the crawl cannot tell it from one that was dropped;
+    the manifest is the only record that the database still has it. An object that
+    was dropped is not listed at all, so its absence is a deletion and is not here.
+
+    Only objects the config documents count: the file passes the repo's include
+    and exclude globs and the schema passes ``ignore_schemas`` /
+    ``include_schemas`` (the rule ``prune_schemas`` applies). A manifest that
+    cannot be read, or that another server or database wrote, says nothing about
+    this database and yields nothing, as it shows no read date."""
+    omissions: dict[str, list[dict[str, str]]] = {}
+    for source_name in sorted(config.live_sources):
+        source = config.live_sources[source_name]
+        repo = config.repos.get(source.repo)
+        if repo is None:
+            continue
+        path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not snapshot_is_of(manifest, source.server, source.database):
+            continue
+        unread = manifest.get("unread")
+        for item in unread if isinstance(unread, list) else []:
+            if not isinstance(item, dict):
+                continue
+            schema, name, kind = item.get("schema"), item.get("name"), item.get("type")
+            if not (isinstance(schema, str) and isinstance(name, str) and isinstance(kind, str)):
+                continue
+            file = _snapshot_file(schema, name, kind)
+            if kind in _SNAPSHOT_FOLDERS and (
+                not _matches(file, repo.include) or _matches(file, repo.exclude)
+            ):
+                continue
+            probe = LineageGraph()
+            probe.add_node(
+                Node(
+                    id=f"view:{schema}.{name}",
+                    node_type=NodeType.VIEW,
+                    name=name,
+                    schema_name=schema,
+                    source_file=file,
+                )
+            )
+            if prune_schemas(probe, config.ignore_schemas, config.include_schemas):
+                continue
+            omissions.setdefault(source.repo, []).append(
+                {
+                    "schema": schema,
+                    "name": name,
+                    "type": kind,
+                    "why": str(item.get("why") or ""),
+                    "file": file,
+                }
+            )
+    return {
+        key: sorted(items, key=lambda i: (i["file"], i["schema"], i["name"], i["type"], i["why"]))
+        for key, items in sorted(omissions.items())
+    }
+
+
+def snapshot_omission_warnings(config: Config) -> list[ParseWarning]:
+    """One ``snapshot_object_unread`` warning per object ``snapshot_omissions`` names.
+
+    Read from the manifest on every run, so a build or check long after the
+    snapshot still reports what that snapshot's own console output did."""
+    return [
+        ParseWarning(
+            file=item["file"],
+            message=(
+                f"the dev database lists {item['type']} {item['schema']}.{item['name']} but the last "
+                f"snapshot could not read it ({item['why'] or 'no reason recorded'}), so it is not in the "
+                f"docs. Run `coop-data-doc snapshot` again once it can be read, or leave it out of "
+                f"what is documented (repos.{key}.exclude, ignore_schemas)"
+            ),
+            category=SNAPSHOT_UNREAD,
+        )
+        for key, items in snapshot_omissions(config).items()
+        for item in items
+    ]
+
+
 def source_coverage(config: Config, inventory: FileInventory, warnings: list[ParseWarning]) -> dict:
     sources = {}
     snapshot_days = live_snapshot_days(config)
+    snapshot_unread = snapshot_omissions(config)
     for key in sorted(set(config.repos) | {"sql", "powerbi"}):
         entries = [entry for entry in inventory.entries if entry.repo_key == key]
         if key in {"sql", "powerbi"} and key not in config.repos:
@@ -91,6 +212,9 @@ def source_coverage(config: Config, inventory: FileInventory, warnings: list[Par
         if key in snapshot_days:
             # only on a live source's repo, so every other estate's graph is unchanged
             sources[key]["live_snapshot"] = snapshot_days[key]
+        if key in snapshot_unread:
+            # only when that read left a documented object out: it was not a complete read
+            sources[key]["live_snapshot_unread"] = snapshot_unread[key]
     return {
         "sources": sources,
         "layers": {
@@ -107,7 +231,9 @@ def source_coverage(config: Config, inventory: FileInventory, warnings: list[Par
         },
         "include_schemas": sorted(config.include_schemas),
         "ignore_schemas": sorted(config.ignore_schemas),
-        "observed": "degraded" if any(w.category in OMISSION_CATEGORIES for w in warnings) else "scanned",
+        "observed": "degraded"
+        if snapshot_unread or any(w.category in OMISSION_CATEGORIES for w in warnings)
+        else "scanned",
     }
 
 

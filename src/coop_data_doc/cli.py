@@ -28,7 +28,12 @@ from coop_data_doc.config import (
     ParseWarning,
     render_config_yaml,
 )
-from coop_data_doc.coverage import OMISSION_CATEGORIES, evidence_summary, source_coverage
+from coop_data_doc.coverage import (
+    OMISSION_CATEGORIES,
+    evidence_summary,
+    snapshot_omission_warnings,
+    source_coverage,
+)
 from coop_data_doc.crawler import FileKind, crawl
 from coop_data_doc.diagnostics import Diagnostics, severity_of
 from coop_data_doc.folders import (
@@ -137,6 +142,12 @@ def build_graph(
     graph.coverage = source_coverage(config, inventory, warnings)
     if any(w.category in OMISSION_CATEGORIES for w in warnings):
         return graph, warnings
+    # An object a live snapshot listed but could not read has no file, so the
+    # crawl is silent about it. Its warning joins after the crawl's own gate:
+    # the files that were read are complete and still parse (the setup wizard
+    # reads its schema choices from this graph), while run_pipeline and the
+    # publication gate treat it as the source omission it is.
+    warnings += snapshot_omission_warnings(config)
 
     sql_entries = inventory.by_kind(FileKind.SQL_FILE)
     _log.debug("parsing %d SQL files (dialect=%s)", len(sql_entries), config.sql_dialect)
@@ -339,7 +350,10 @@ def _publication_blockers(warnings: list[ParseWarning]) -> list[str]:
     """Failure lines for diagnostics that must stop publication even without --strict:
     source omissions (OMISSION_CATEGORIES) and semantic-model identity collisions.
     Both hide objects the previous generation may document; publishing would read
-    as their deletion and could prune authored intent or cached decisions."""
+    as their deletion and could prune authored intent or cached decisions. An
+    object a live snapshot listed but could not read is such an omission
+    (``snapshot_object_unread``): the previous docs stay until it is read again
+    or left out of what is documented."""
     blockers = OMISSION_CATEGORIES | {"identity_collision"}
     return [f"{w.category}: {w.file}" for w in warnings if w.category in blockers]
 
@@ -412,7 +426,8 @@ def _scan(
     # Validate before publishing any artifacts: a rejected scan must not replace
     # the previous graph while its manifest/pages still describe it. Without
     # --strict only source OMISSIONS (an incomplete crawl, an unreadable or
-    # oversized file, a symlink escape) and identity collisions reject the run:
+    # oversized file, a symlink escape, an object a live snapshot could not
+    # read) and identity collisions reject the run:
     # the objects they hide would otherwise vanish from the docs as if deleted.
     # A parse error inside a readable file stays a diagnostic (the other files
     # are still documented and `coverage.observed` says "degraded"); --strict

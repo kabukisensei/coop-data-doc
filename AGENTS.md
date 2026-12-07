@@ -174,7 +174,8 @@ Use sibling source and output folders. A strict scan failure preserves previousl
 published graph/diagnostics/pages. An incomplete directory crawl is fatal even
 without `--strict` and stops before parsing or cache updates. Scan/build cache
 writes are deferred until validation passes. File-level omissions (unreadable or
-oversized files, symlink escapes) and semantic-model identity collisions also
+oversized files, symlink escapes, an object a live snapshot listed but could not
+read: `snapshot_object_unread`) and semantic-model identity collisions also
 reject publication in non-strict mode; a parse error inside a readable file stays
 a diagnostic, marks `coverage.observed` as `degraded`, and fails only `--strict`
 and `check`. Successful
@@ -349,7 +350,8 @@ Azure CLI (`az account get-access-token`); it is never printed or logged.
   least one snapshot was taken.
 - **Exit codes:** `0` done (also when skipped); `1` not configured, not a dev
   source, the extra or driver missing, sign-in or connection failed, or the folder
-  refused. Warnings never change the exit code.
+  refused. Warnings never change the snapshot's exit code; with `--build` the build's
+  own exit code follows (2 when it is rejected, as for an `unread` object above).
 
 **Two live sources (a Warehouse and a Lakehouse).** A three-part reference
 `<database>.<schema>.<name>` joins the object the live source for that database
@@ -375,7 +377,17 @@ reference to it as `cross_database_ambiguous`. Both are advisory warnings.
 ```
 
 `unread` objects are absent from the docs (this sign-in lacks `VIEW DEFINITION`, the
-module is encrypted, or two names differ only by case). `renamed` modules are
+module is encrypted, or two names differ only by case). The database still lists
+them, so they are an omission and not a deletion: while the manifest names one the
+config documents, every later `scan` / `build` / `check` (a separate run included)
+reports it as `snapshot_object_unread` (error severity) on the file it would be in,
+coverage is `observed: degraded` with the entries under
+`coverage.sources.<repo>.live_snapshot_unread`, and publication is rejected with exit 2,
+so the previously published docs stay. It clears when a later snapshot reads the
+object, or when the object is left out of what is documented (the repo's `exclude`
+or folder selection, `ignore_schemas`, `include_schemas`). An object dropped from the
+database is not listed at all: its file is removed and the docs drop it as a
+deletion. `renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list
 its dependencies and the lineage is not cross-checked. A snapshot sees what a repo
