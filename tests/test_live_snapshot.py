@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_cli import run
@@ -587,8 +588,9 @@ class MemoryFiles:
         """The spelling the entry at ``parts`` is stored under; None when nothing is there."""
         if self.case_sensitive:
             return parts if parts in self.entries else None
-        folded = tuple(part.lower() for part in parts)
-        return next((k for k in self.entries if tuple(p.lower() for p in k) == folded), None)
+        # by Unicode case folding, as such filesystems do: the long s is an s to them
+        folded = tuple(part.casefold() for part in parts)
+        return next((k for k in self.entries if tuple(p.casefold() for p in k) == folded), None)
 
     def files(self) -> dict[str, str]:
         return {"/".join(k): text for k, text in sorted(self.entries.items()) if text is not None}
@@ -664,6 +666,10 @@ class MemoryPath:
 
     def samefile(self, other: "MemoryPath") -> bool:
         return self._key() == other._key()
+
+    def stat(self) -> SimpleNamespace:
+        # the spelling an entry is stored under stands in for its inode
+        return SimpleNamespace(st_dev=0, st_ino=self._key())
 
 
 _STEADY = "Stored Procedures/dbo.usp_steady.sql"
@@ -798,6 +804,90 @@ def test_an_object_renamed_only_in_case_leaves_one_file_on_this_filesystem(tmp_p
     assert (third.written, third.removed) == (0, 0)
     assert {k: v for k, v in tree(folder).items() if k != live.MANIFEST} == before
     assert (procedure.read_bytes(), procedure.stat().st_mtime_ns, procedure.stat().st_ino) == untouched
+
+
+LONG_S = "\u017f"  # the long s: `str.lower` leaves it alone, Unicode case folding makes it an s
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_a_rename_only_the_filesystem_calls_a_case_change_keeps_the_current_file(
+    monkeypatch, case_sensitive: bool
+):
+    """`dbo.S` read again as `dbo.ſ`. Lowercased, the two file names differ, and on a
+    filesystem that ignores case by Unicode case folding they are one file: the one
+    just written, which must not be deleted. Where they are two files the old one goes."""
+    monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
+    assert "S".lower() != LONG_S.lower() and "S".casefold() == LONG_S.casefold()
+    files = MemoryFiles(case_sensitive)
+    folder = MemoryPath(files)
+    old, new = "Tables/dbo.S.sql", f"Tables/dbo.{LONG_S}.sql"
+
+    def snapshot(table: str) -> live.SnapshotResult:
+        catalog = _renamed_only_in_case(table, "Gadget")
+        return live.write_snapshot("dev_wh", load_source(), folder, catalog, NOW)
+
+    first = snapshot("S")
+    assert (first.written, first.removed) == (4, 0)
+    assert old in files.files()
+
+    second = snapshot(LONG_S)
+    if case_sensitive:
+        assert (second.written, second.removed) == (1, 1)
+        assert files.unlinked == [old]
+        assert not (folder / old).exists()
+        assert new in files.files()
+    else:
+        # the old spelling is the file just written: rewritten in place, never unlinked
+        assert files.unlinked == []
+        assert (second.written, second.removed) == (1, 0)
+        assert old in files.files() and new not in files.files()
+        assert (folder / old).samefile(folder / new)
+    assert (folder / new).read_text() == f"CREATE TABLE [dbo].[{LONG_S}] (\n    [id] int NOT NULL\n);\n"
+    assert live.read_manifest(folder)["files"] == ["Dependencies.json", _STEADY, new, "Views/dbo.Gadget.sql"]
+
+    settled, unlinked = files.files(), list(files.unlinked)
+    third = snapshot(LONG_S)
+    assert (third.written, third.removed) == (0, 0)
+    assert files.unlinked == unlinked
+    assert {k: v for k, v in files.files().items() if k != live.MANIFEST} == {
+        k: v for k, v in settled.items() if k != live.MANIFEST
+    }
+    assert files.written.count(_STEADY) == 1 and _STEADY not in files.unlinked
+
+    # dropping the object afterwards removes its one file under either spelling
+    catalog = _renamed_only_in_case(LONG_S, "Gadget")
+    catalog.objects = [o for o in catalog.objects if o[2] != LONG_S]
+    dropped = live.write_snapshot("dev_wh", load_source(), folder, catalog, NOW)
+    assert dropped.removed == 1
+    assert not (folder / new).exists() and not (folder / old).exists()
+
+
+def test_a_rename_only_the_filesystem_calls_a_case_change_on_this_filesystem(tmp_path: Path):
+    """The same rename through the real writer on this machine's filesystem, whether
+    or not it takes `S` and the long s for one name: the current file is there after
+    the rename, holding the current definition, and a third refresh changes nothing."""
+    config_path = workspace(tmp_path)
+    columns = [(1, 1, "id", "int", "sys", False, 4, 10, 0, False)]
+
+    def conn(table: str) -> FakeConnection:
+        return FakeConnection(objects=[(1, "dbo", table, "U ")], modules=[], columns=columns, dependencies=[])
+
+    take(config_path, conn("S"))
+    tables = tmp_path / "live" / "warehouse" / "Tables"
+    one_name = (tables / f"dbo.{LONG_S}.sql").exists()
+
+    second = take(config_path, conn(LONG_S))
+    assert (second.written, second.removed) == ((1, 0) if one_name else (1, 1))
+    assert [p.name.casefold() for p in tables.iterdir()] == ["dbo.s.sql"]
+    assert (tables / f"dbo.{LONG_S}.sql").read_text(encoding="utf-8") == (
+        f"CREATE TABLE [dbo].[{LONG_S}] (\n    [id] int NOT NULL\n);\n"
+    )
+    assert (tables / "dbo.S.sql").exists() == one_name
+    assert live.read_manifest(tables.parent)["files"] == ["Dependencies.json", f"Tables/dbo.{LONG_S}.sql"]
+
+    third = take(config_path, conn(LONG_S))
+    assert (third.written, third.removed) == (0, 0)
+    assert (tables / f"dbo.{LONG_S}.sql").is_file()
 
 
 def test_connection_string_is_read_only_and_holds_no_password():
