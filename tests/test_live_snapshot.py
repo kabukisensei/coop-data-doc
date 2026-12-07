@@ -1235,3 +1235,92 @@ def test_an_oversized_file_elsewhere_does_not_hide_an_unread_object(tmp_path: Pa
     assert "crawl_incomplete" in {w.category for w in warnings} and not graph.nodes
     assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
     assert published_docs(tmp_path) == published
+
+
+# --------------------------------------------------------------------------
+# issue #137, review round 3: the crawl and the unread list are one snapshot's.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"], ["check"]],
+    ids=["build", "build --strict", "scan", "check"],
+)
+def test_a_recovery_that_finishes_right_after_the_crawl_does_not_clear_what_the_crawl_missed(
+    tmp_path: Path, monkeypatch, args
+):
+    """The crawl lists the folder of the partial snapshot (no file for the view).
+    A recovery snapshot finishes before the run reads the manifest: its empty
+    unread list is not about the files that were crawled."""
+    from coop_data_doc import cli
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+
+    real = cli.crawl
+    crawls = []
+
+    def crawl_then_recover(config):
+        inventory, warnings = real(config)
+        crawls.append({entry.path for entry in inventory.entries if entry.repo_key == "warehouse"})
+        if len(crawls) == 1:
+            # the recovery snapshot finishes here: immediately after the real crawl
+            # returned, before this run reads the manifest's unread list
+            take(config_path, whole_read(), now=NOW + timedelta(days=2))
+        return inventory, warnings
+
+    monkeypatch.setattr(cli, "crawl", crawl_then_recover)
+
+    result = run(args, tmp_path)
+    assert UNREAD_FILE not in crawls[0]  # this run's inventory lacks the view
+    folder = tmp_path / "live" / "warehouse"
+    assert live.read_manifest(folder)["unread"] == [] and (folder / UNREAD_FILE).is_file()
+    assert result.exit_code == 2, result.output
+    assert f"crawl_incomplete: {live.MANIFEST}" in result.output, result.output
+    assert published_docs(tmp_path) == published  # the view's page survives
+
+    # The next run crawls the recovered snapshot from the start and publishes it.
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    assert UNREAD_FILE in crawls[1]
+    assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
+    assert run(["check"], tmp_path).exit_code == 0
+
+
+def test_the_unread_list_is_refused_when_the_manifest_is_not_the_one_the_crawl_began_under(tmp_path: Path):
+    from coop_data_doc.coverage import snapshot_generations, snapshot_omissions
+
+    config_path = estate(tmp_path)
+    config = load(config_path)  # the folder is not there before the first snapshot
+    listed = {"warehouse": [{**UNREAD_VIEW, "file": UNREAD_FILE}]}
+
+    # No snapshot yet, then the first one finishes while the crawl runs.
+    before = snapshot_generations(config)
+    assert before == {"dev_wh": None}
+    take(config_path, partial_read())
+    found: list = []
+    assert snapshot_omissions(config, found, before) == {}
+    assert [(w.category, w.file) for w in found] == [("crawl_incomplete", live.MANIFEST)]
+    assert "dev_wh" in found[0].message and "warehouse" in found[0].message
+
+    # The same manifest on both sides of the crawl: its list is the crawl's.
+    before = snapshot_generations(config)
+    found = []
+    assert snapshot_omissions(config, found, before) == listed and found == []
+
+    # A partial snapshot replaced by a recovery, and a whole one by a partial one.
+    take(config_path, whole_read(), now=NOW + timedelta(days=1))
+    assert snapshot_omissions(config, found, before) == {}
+    assert [w.category for w in found] == ["crawl_incomplete"]
+    before = snapshot_generations(config)
+    take(config_path, partial_read(), now=NOW + timedelta(days=2))
+    found = []
+    assert snapshot_omissions(config, found, before) == {}
+    assert [w.category for w in found] == ["crawl_incomplete"]
+
+    # Without the crawl's generation (a caller that does not crawl) the list is read as it is.
+    assert snapshot_omissions(config) == listed

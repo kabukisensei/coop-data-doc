@@ -31,6 +31,7 @@ from coop_data_doc.config import (
 from coop_data_doc.coverage import (
     OMISSION_CATEGORIES,
     evidence_summary,
+    snapshot_generations,
     snapshot_omission_warnings,
     snapshot_omissions,
     source_coverage,
@@ -135,6 +136,9 @@ def build_graph(
     graph = LineageGraph()
     # A spinner (not a silent call) so the crawl — the first, fully blocking
     # stage — visibly shows activity instead of looking frozen on a slow estate.
+    # Each live snapshot's manifest as it is before the crawl: the read of its
+    # unread list below is refused when a snapshot rewrote it in the meantime.
+    snapshot_crawled = snapshot_generations(config)
     with progress.spinner("Crawling repos"):
         inventory, warnings = crawl(config)
     progress.line(f"  {len(inventory.entries)} files found")
@@ -146,8 +150,10 @@ def build_graph(
     # report nothing for an object this run's crawl did not find.
     # A manifest that is there but cannot be opened leaves that list unknown: it
     # is a `file_unreadable` omission and stops the run at the gate just below.
+    # A manifest a snapshot rewrote since the crawl began is not the one the
+    # crawled files belong to: `crawl_incomplete`, the hard stop just below.
     manifest_unreadable: list[ParseWarning] = []
-    snapshot_unread = snapshot_omissions(config, manifest_unreadable)
+    snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled)
     warnings += manifest_unreadable
     graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread)
     if any(w.category == "crawl_incomplete" for w in warnings):

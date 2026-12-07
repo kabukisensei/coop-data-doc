@@ -124,8 +124,31 @@ def _repos_selecting(config: Config, folder: Path, file: str) -> list[str]:
     return selecting
 
 
+def snapshot_generations(config: Config) -> dict[str, str | None]:
+    """The text of each live source's snapshot manifest as it is now, by source name.
+
+    Taken BEFORE the crawl and handed to ``snapshot_omissions`` after it. Every
+    snapshot rewrites the manifest before it touches a file and again when it is
+    done, so the same text on both sides of the crawl means the files the crawl
+    listed and the ``unread`` list are one snapshot's. ``None``: no manifest that
+    can be read as text (not there, or it cannot be opened)."""
+    texts: dict[str, str | None] = {}
+    for source_name in sorted(config.live_sources):
+        repo = config.repos.get(config.live_sources[source_name].repo)
+        if repo is None:
+            continue
+        path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
+        try:
+            texts[source_name] = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            texts[source_name] = None
+    return texts
+
+
 def snapshot_omissions(
-    config: Config, unreadable: list[ParseWarning] | None = None
+    config: Config,
+    unreadable: list[ParseWarning] | None = None,
+    crawled: dict[str, str | None] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Objects each live source's last read listed but could not read, by repo key.
 
@@ -148,7 +171,16 @@ def snapshot_omissions(
     nothing here either, and a ``file_unreadable`` warning is appended to
     ``unreadable`` so the run stops at the same gate as a source file that could
     not be read. Trusting an empty list would publish whatever that snapshot
-    left out as deleted."""
+    left out as deleted.
+
+    ``crawled`` is ``snapshot_generations`` as it was before this run's crawl. A
+    manifest whose text is no longer that one was rewritten while the crawl ran:
+    a snapshot started or finished in between, so the files the crawl listed and
+    this ``unread`` list are not one snapshot's. A recovery that finishes right
+    after the crawl would otherwise hand an empty list to an inventory that lacks
+    the object, and the object would be published as deleted. Such a source
+    yields nothing and a ``crawl_incomplete`` warning is appended to
+    ``unreadable``: the run is rejected and the next one reads one snapshot."""
     omissions: dict[str, list[dict[str, str]]] = {}
     for source_name in sorted(config.live_sources):
         source = config.live_sources[source_name]
@@ -157,9 +189,9 @@ def snapshot_omissions(
             continue
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
+            text: str | None = path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError, ValueError):
-            continue
+            text = None
         except OSError as exc:
             if unreadable is not None:
                 unreadable.append(
@@ -173,6 +205,27 @@ def snapshot_omissions(
                         category="file_unreadable",
                     )
                 )
+            continue
+        if crawled is not None and crawled.get(source_name) != text:
+            # the one read the list below would come from is not the manifest the
+            # crawl started under: never pair a newer list with an older inventory
+            if unreadable is not None:
+                unreadable.append(
+                    ParseWarning(
+                        file=_SNAPSHOT_MANIFEST,
+                        message=(
+                            f"the snapshot of live source '{source_name}' in repo '{source.repo}' "
+                            f"changed while this run was reading its files (a `coop-data-doc snapshot` "
+                            f"ran at the same time), so the files read and the snapshot's list of "
+                            f"unread objects are not from one snapshot. Run again"
+                        ),
+                        category="crawl_incomplete",
+                    )
+                )
+            continue
+        try:
+            manifest = json.loads(text) if text is not None else None
+        except ValueError:
             continue
         if not snapshot_is_of(manifest, source.server, source.database):
             continue

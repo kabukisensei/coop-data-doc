@@ -390,7 +390,11 @@ the same folder; `ignore_schemas`; `include_schemas`). An object dropped from th
 database is not listed at all: its file is removed and the docs drop it as a
 deletion. A manifest that is there but cannot be opened (permission denied, a
 locked file) leaves that list unknown, so it is reported as `file_unreadable` on
-`.coop-data-doc-snapshot.json` and rejects publication the same way. `renamed` modules are
+`.coop-data-doc-snapshot.json` and rejects publication the same way. A run reads the
+files and that list from one snapshot: when a snapshot rewrites the manifest while a
+`scan` / `build` / `check` is crawling (it started or finished in between), that run is
+rejected with `crawl_incomplete` on `.coop-data-doc-snapshot.json` (exit 2, the published
+docs stay); run it again. `renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list
 its dependencies and the lineage is not cross-checked. A snapshot sees what a repo
