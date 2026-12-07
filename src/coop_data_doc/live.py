@@ -720,15 +720,22 @@ def write_snapshot(
             if not same:
                 atomic_write_text(target, files[relative])
                 written += 1
-        keep = {relative.lower() for relative in files}
+        current = {relative.lower(): relative for relative in files}
         removed = 0
         for relative in old_files:
-            if relative.lower() in keep:
+            if relative in files:
                 continue
             target = _safe_target(folder, relative)
-            if target is not None and target.is_file():
-                target.unlink()
-                removed += 1
+            if target is None or not target.is_file():
+                continue
+            # An object renamed only in case: where the filesystem ignores case the old
+            # spelling is the file just written, and stays. Where it does not, the old
+            # spelling is a second file that would still be crawled, and goes.
+            respelled = current.get(relative.lower())
+            if respelled is not None and target.samefile(folder / respelled):
+                continue
+            target.unlink()
+            removed += 1
         taken_at = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         manifest = {
             "version": MANIFEST_VERSION,
