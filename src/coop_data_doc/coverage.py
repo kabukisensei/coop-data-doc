@@ -102,6 +102,28 @@ def _snapshot_file(schema: str, name: str, kind: str) -> str:
     return f"{folder}/{file}" if folder else file
 
 
+def _repos_selecting(config: Config, folder: Path, file: str) -> list[str]:
+    """Keys of the configured repos whose crawl would read ``folder / file``.
+
+    Not only the live source's own repo: a second repo over the same folder (or a
+    parent of it) with its own globs documents files the first one leaves out. The
+    crawler's rule, per root: the path relative to that root has no hidden part,
+    passes ``include`` and matches no ``exclude``."""
+    target = folder / file
+    selecting = []
+    for key in sorted(config.repos):
+        repo = config.repos[key]
+        try:
+            relative = target.relative_to(config.repo_root(key)).as_posix()
+        except ValueError:
+            continue  # not under this root
+        if any(part.startswith(".") for part in relative.split("/")):
+            continue
+        if _matches(relative, repo.include) and not _matches(relative, repo.exclude):
+            selecting.append(key)
+    return selecting
+
+
 def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
     """Objects each live source's last read listed but could not read, by repo key.
 
@@ -111,9 +133,11 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
     the manifest is the only record that the database still has it. An object that
     was dropped is not listed at all, so its absence is a deletion and is not here.
 
-    Only objects the config documents count: the file passes the repo's include
-    and exclude globs and the schema passes ``ignore_schemas`` /
-    ``include_schemas`` (the rule ``prune_schemas`` applies). A manifest that
+    Only objects the config documents count: some configured repo's crawl would
+    read the file (any repo whose root holds it, by that repo's include and
+    exclude globs on the path relative to its root, not only the live source's
+    own repo) and the schema passes ``ignore_schemas`` / ``include_schemas``
+    (the rule ``prune_schemas`` applies). A manifest that
     cannot be read, or that another server or database wrote, says nothing about
     this database and yields nothing, as it shows no read date."""
     omissions: dict[str, list[dict[str, str]]] = {}
@@ -137,8 +161,8 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
             if not (isinstance(schema, str) and isinstance(name, str) and isinstance(kind, str)):
                 continue
             file = _snapshot_file(schema, name, kind)
-            if kind in _SNAPSHOT_FOLDERS and (
-                not _matches(file, repo.include) or _matches(file, repo.exclude)
+            if kind in _SNAPSHOT_FOLDERS and not _repos_selecting(
+                config, config.repo_root(source.repo), file
             ):
                 continue
             probe = LineageGraph()
@@ -168,28 +192,38 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def snapshot_omission_warnings(omissions: dict[str, list[dict[str, str]]]) -> list[ParseWarning]:
+def snapshot_omission_warnings(
+    config: Config, omissions: dict[str, list[dict[str, str]]]
+) -> list[ParseWarning]:
     """One ``snapshot_object_unread`` warning per object ``omissions`` names.
 
     ``omissions`` is the run's one ``snapshot_omissions`` read, the same one its
     coverage was computed from. Reading the manifest again here could see a later
     snapshot than the one the crawled files and the coverage came from, and so
     drop the warning for an object this run did not read. A build or check long
-    after the snapshot still reports what that snapshot's own console output did."""
-    return [
-        ParseWarning(
-            file=item["file"],
-            message=(
-                f"the dev database lists {item['type']} {item['schema']}.{item['name']} but the last "
-                f"snapshot could not read it ({item['why'] or 'no reason recorded'}), so it is not in the "
-                f"docs. Run `coop-data-doc snapshot` again once it can be read, or leave it out of "
-                f"what is documented (repos.{key}.exclude, ignore_schemas)"
-            ),
-            category=SNAPSHOT_UNREAD,
-        )
-        for key, items in omissions.items()
-        for item in items
-    ]
+    after the snapshot still reports what that snapshot's own console output did.
+
+    The way out it names is the ``exclude`` of every repo that reads the file,
+    which need not be the live source's own repo (``config`` is read for that
+    only; the manifest is not read here)."""
+    found = []
+    for key, items in omissions.items():
+        for item in items:
+            readers = _repos_selecting(config, config.repo_root(key), item["file"]) or [key]
+            excludes = ", ".join(f"repos.{reader}.exclude" for reader in readers)
+            found.append(
+                ParseWarning(
+                    file=item["file"],
+                    message=(
+                        f"the dev database lists {item['type']} {item['schema']}.{item['name']} but the "
+                        f"last snapshot could not read it ({item['why'] or 'no reason recorded'}), so it "
+                        f"is not in the docs. Run `coop-data-doc snapshot` again once it can be read, or "
+                        f"leave it out of what is documented ({excludes}, ignore_schemas)"
+                    ),
+                    category=SNAPSHOT_UNREAD,
+                )
+            )
+    return found
 
 
 def source_coverage(

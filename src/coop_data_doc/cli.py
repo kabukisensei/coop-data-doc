@@ -153,7 +153,7 @@ def build_graph(
     # the files that were read are complete and still parse (the setup wizard
     # reads its schema choices from this graph), while run_pipeline and the
     # publication gate treat it as the source omission it is.
-    warnings += snapshot_omission_warnings(snapshot_unread)
+    warnings += snapshot_omission_warnings(config, snapshot_unread)
 
     sql_entries = inventory.by_kind(FileKind.SQL_FILE)
     _log.debug("parsing %d SQL files (dialect=%s)", len(sql_entries), config.sql_dialect)

@@ -384,8 +384,9 @@ reports it as `snapshot_object_unread` (error severity) on the file it would be 
 coverage is `observed: degraded` with the entries under
 `coverage.sources.<repo>.live_snapshot_unread`, and publication is rejected with exit 2,
 so the previously published docs stay. It clears when a later snapshot reads the
-object, or when the object is left out of what is documented (the repo's `exclude`
-or folder selection, `ignore_schemas`, `include_schemas`). An object dropped from the
+object, or when the object is left out of what is documented (the `exclude` or
+folder selection of every repo that reads its file, which can be a second repo over
+the same folder; `ignore_schemas`; `include_schemas`). An object dropped from the
 database is not listed at all: its file is removed and the docs drop it as a
 deletion. `renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is

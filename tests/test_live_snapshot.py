@@ -1083,3 +1083,52 @@ def test_a_snapshot_that_finishes_mid_run_does_not_clear_what_that_run_missed(tm
     assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
     assert run(["check"], tmp_path).exit_code == 0
     assert reads[2:] == [{}]
+
+
+@pytest.mark.parametrize(
+    ("second_root", "prefix"),
+    [("./live/warehouse", ""), ("./live", "warehouse/")],
+    ids=["same folder", "parent folder"],
+)
+def test_an_unread_object_another_repo_over_the_folder_documents_is_an_omission(
+    tmp_path: Path, second_root: str, prefix: str
+):
+    """The live source's own repo reads only Tables/; a second repo over the same
+    folder publishes the views. Its view going unread is still an omission."""
+    from coop_data_doc.coverage import snapshot_omissions
+
+    config_path = estate(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    own = '    include: ["**/*.sql"]\n'
+    second = f'  views:\n    path: {second_root}\n    include: ["{prefix}Views/**/*.sql"]\n'
+    assert own in text
+    config_path.write_text(text.replace(own, '    include: ["Tables/**/*.sql"]\n' + second), encoding="utf-8")
+
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    nodes = json.loads(published["graph.json"])["nodes"]
+    assert nodes["view:dbo.v_region"]["source_file"] == f"{prefix}{UNREAD_FILE}"  # through `views`
+
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    config = Config.load(config_path)
+    assert snapshot_omissions(config) == {"warehouse": [{**UNREAD_VIEW, "file": UNREAD_FILE}]}
+    graph, summary, unread = evidence(config_path)
+    assert [(w.file, w.category) for w in unread] == [(UNREAD_FILE, "snapshot_object_unread")]
+    # the way out is the repo that reads the file, not the live source's own
+    assert "repos.views.exclude" in unread[0].message and "repos.warehouse" not in unread[0].message
+    assert graph.coverage["observed"] == "degraded" and summary["complete"] is False
+    for args in (["build", "--non-interactive"], ["check"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2, result.output
+        assert f"snapshot_object_unread: {UNREAD_FILE}" in result.output
+    assert published_docs(tmp_path) == published  # the view's page is not removed
+
+    # Left out of the repo that read it, no configured crawl would read it: not an omission.
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text.replace(second, second + f'    exclude: ["{prefix}Views/dbo.v_region.sql"]\n'), encoding="utf-8"
+    )
+    assert snapshot_omissions(Config.load(config_path)) == {}
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    assert "view:dbo.v_region" not in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
