@@ -32,6 +32,7 @@ from coop_data_doc.coverage import (
     OMISSION_CATEGORIES,
     evidence_summary,
     snapshot_omission_warnings,
+    snapshot_omissions,
     source_coverage,
 )
 from coop_data_doc.crawler import FileKind, crawl
@@ -139,7 +140,12 @@ def build_graph(
     progress.line(f"  {len(inventory.entries)} files found")
     _log.debug("crawled %d files across %d repos", len(inventory.entries), len(config.repos))
 
-    graph.coverage = source_coverage(config, inventory, warnings)
+    # What the last live snapshot could not read is read from its manifest ONCE
+    # per run; the coverage and the warnings below both come from this one
+    # answer. A second read could see a snapshot that finished in between and
+    # report nothing for an object this run's crawl did not find.
+    snapshot_unread = snapshot_omissions(config)
+    graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread)
     if any(w.category in OMISSION_CATEGORIES for w in warnings):
         return graph, warnings
     # An object a live snapshot listed but could not read has no file, so the
@@ -147,7 +153,7 @@ def build_graph(
     # the files that were read are complete and still parse (the setup wizard
     # reads its schema choices from this graph), while run_pipeline and the
     # publication gate treat it as the source omission it is.
-    warnings += snapshot_omission_warnings(config)
+    warnings += snapshot_omission_warnings(snapshot_unread)
 
     sql_entries = inventory.by_kind(FileKind.SQL_FILE)
     _log.debug("parsing %d SQL files (dialect=%s)", len(sql_entries), config.sql_dialect)

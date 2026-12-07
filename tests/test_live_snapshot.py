@@ -1032,3 +1032,54 @@ def test_the_offline_name_of_an_unread_objects_file_is_the_snapshots(tmp_path: P
         for schema in names:
             for name in names:
                 assert coverage._snapshot_file(schema, name, word) == live.relative_path(schema, name, code)
+
+
+# --------------------------------------------------------------------------
+# issue #137, review round 2: the gaps an independent review found in the gate.
+# --------------------------------------------------------------------------
+
+
+def published_docs(tmp_path: Path) -> dict[str, bytes]:
+    docs = tmp_path / "data-docs"
+    return {p.relative_to(docs).as_posix(): p.read_bytes() for p in docs.rglob("*") if p.is_file()}
+
+
+def test_a_snapshot_that_finishes_mid_run_does_not_clear_what_that_run_missed(tmp_path: Path, monkeypatch):
+    """The manifest is read once per run. A recovery snapshot that finishes after a
+    run's crawl missed the view must not empty that run's omission list."""
+    from coop_data_doc import cli, coverage
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+
+    real = coverage.snapshot_omissions
+    reads = []
+
+    def read(config):
+        found = real(config)
+        reads.append(found)
+        if len(reads) == 1:
+            # the recovery snapshot finishes here: after this run's crawl (the view's
+            # file was not there) and after its first read of the manifest
+            take(config_path, whole_read(), now=NOW + timedelta(days=2))
+        return found
+
+    monkeypatch.setattr(coverage, "snapshot_omissions", read)
+    monkeypatch.setattr(cli, "snapshot_omissions", read, raising=False)
+
+    result = run(["build", "--non-interactive"], tmp_path)
+    assert reads == [{"warehouse": [{**UNREAD_VIEW, "file": UNREAD_FILE}]}]  # one read, not two
+    assert result.exit_code == 2, result.output
+    assert f"scan rejected: snapshot_object_unread: {UNREAD_FILE}" in result.output
+    assert published_docs(tmp_path) == published  # the view is not dropped as if deleted
+
+    # The next run starts from the recovered snapshot: one read again, nothing unread.
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    assert reads[1:] == [{}]
+    assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
+    assert run(["check"], tmp_path).exit_code == 0
+    assert reads[2:] == [{}]

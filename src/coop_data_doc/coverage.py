@@ -168,11 +168,14 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def snapshot_omission_warnings(config: Config) -> list[ParseWarning]:
-    """One ``snapshot_object_unread`` warning per object ``snapshot_omissions`` names.
+def snapshot_omission_warnings(omissions: dict[str, list[dict[str, str]]]) -> list[ParseWarning]:
+    """One ``snapshot_object_unread`` warning per object ``omissions`` names.
 
-    Read from the manifest on every run, so a build or check long after the
-    snapshot still reports what that snapshot's own console output did."""
+    ``omissions`` is the run's one ``snapshot_omissions`` read, the same one its
+    coverage was computed from. Reading the manifest again here could see a later
+    snapshot than the one the crawled files and the coverage came from, and so
+    drop the warning for an object this run did not read. A build or check long
+    after the snapshot still reports what that snapshot's own console output did."""
     return [
         ParseWarning(
             file=item["file"],
@@ -184,15 +187,20 @@ def snapshot_omission_warnings(config: Config) -> list[ParseWarning]:
             ),
             category=SNAPSHOT_UNREAD,
         )
-        for key, items in snapshot_omissions(config).items()
+        for key, items in omissions.items()
         for item in items
     ]
 
 
-def source_coverage(config: Config, inventory: FileInventory, warnings: list[ParseWarning]) -> dict:
+def source_coverage(
+    config: Config,
+    inventory: FileInventory,
+    warnings: list[ParseWarning],
+    snapshot_unread: dict[str, list[dict[str, str]]],
+) -> dict:
+    """``snapshot_unread`` is the run's one ``snapshot_omissions`` read (never read here)."""
     sources = {}
     snapshot_days = live_snapshot_days(config)
-    snapshot_unread = snapshot_omissions(config)
     for key in sorted(set(config.repos) | {"sql", "powerbi"}):
         entries = [entry for entry in inventory.entries if entry.repo_key == key]
         if key in {"sql", "powerbi"} and key not in config.repos:
