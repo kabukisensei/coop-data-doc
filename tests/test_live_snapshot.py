@@ -1059,8 +1059,8 @@ def test_a_snapshot_that_finishes_mid_run_does_not_clear_what_that_run_missed(tm
     real = coverage.snapshot_omissions
     reads = []
 
-    def read(config):
-        found = real(config)
+    def read(*args):
+        found = real(*args)
         reads.append(found)
         if len(reads) == 1:
             # the recovery snapshot finishes here: after this run's crawl (the view's
@@ -1132,3 +1132,50 @@ def test_an_unread_object_another_repo_over_the_folder_documents_is_an_omission(
     assert snapshot_omissions(Config.load(config_path)) == {}
     assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
     assert "view:dbo.v_region" not in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
+
+
+def test_a_manifest_that_cannot_be_opened_is_not_an_empty_unread_list(tmp_path: Path, monkeypatch):
+    """The build account reads the SQL files but is denied the manifest. After a
+    partial snapshot that must not publish the missing view as a deletion."""
+    from coop_data_doc.coverage import snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+
+    real = Path.read_text
+
+    def denied(self, *args, **kwargs):
+        if self.name == live.MANIFEST:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", denied)
+        graph, _, warnings = run_pipeline(Config.load(config_path), interactive=False)
+        unreadable = [w for w in warnings if w.category == "file_unreadable"]
+        assert [w.file for w in unreadable] == [live.MANIFEST]
+        assert "dev_wh" in unreadable[0].message and "Permission denied" in unreadable[0].message
+        assert graph.coverage["observed"] == "degraded"
+        rejected = f"file_unreadable: {live.MANIFEST}"
+        for args in (["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"]):
+            result = run(args, tmp_path)
+            assert result.exit_code == 2 and f"scan rejected: {rejected}" in result.output, result.output
+        for args in (["check"], ["check", "--lenient"]):
+            result = run(args, tmp_path)
+            assert result.exit_code == 2 and f"check: {rejected}" in result.output, result.output
+        # the previously published files survive: the view is not silently dropped
+        assert published_docs(tmp_path) == published
+
+    # With the manifest readable again the run reports what that snapshot left out.
+    result = run(["build", "--non-interactive"], tmp_path)
+    assert result.exit_code == 2 and f"snapshot_object_unread: {UNREAD_FILE}" in result.output
+    assert published_docs(tmp_path) == published
+
+    # A manifest that is not there at all (never snapshotted) says nothing and is no failure.
+    (tmp_path / "live" / "warehouse" / live.MANIFEST).unlink()
+    found: list = []
+    assert snapshot_omissions(Config.load(config_path), found) == {} and found == []

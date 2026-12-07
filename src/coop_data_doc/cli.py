@@ -144,7 +144,11 @@ def build_graph(
     # per run; the coverage and the warnings below both come from this one
     # answer. A second read could see a snapshot that finished in between and
     # report nothing for an object this run's crawl did not find.
-    snapshot_unread = snapshot_omissions(config)
+    # A manifest that is there but cannot be opened leaves that list unknown: it
+    # is a `file_unreadable` omission and stops the run at the gate just below.
+    manifest_unreadable: list[ParseWarning] = []
+    snapshot_unread = snapshot_omissions(config, manifest_unreadable)
+    warnings += manifest_unreadable
     graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread)
     if any(w.category in OMISSION_CATEGORIES for w in warnings):
         return graph, warnings

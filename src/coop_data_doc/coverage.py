@@ -124,7 +124,9 @@ def _repos_selecting(config: Config, folder: Path, file: str) -> list[str]:
     return selecting
 
 
-def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
+def snapshot_omissions(
+    config: Config, unreadable: list[ParseWarning] | None = None
+) -> dict[str, list[dict[str, str]]]:
     """Objects each live source's last read listed but could not read, by repo key.
 
     The manifest's ``unread`` entries (the sign-in saw no definition or no columns,
@@ -137,9 +139,16 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
     read the file (any repo whose root holds it, by that repo's include and
     exclude globs on the path relative to its root, not only the live source's
     own repo) and the schema passes ``ignore_schemas`` / ``include_schemas``
-    (the rule ``prune_schemas`` applies). A manifest that
-    cannot be read, or that another server or database wrote, says nothing about
-    this database and yields nothing, as it shows no read date."""
+    (the rule ``prune_schemas`` applies). A manifest that is not there, is not
+    JSON, or that another server or database wrote, says nothing about this
+    database and yields nothing, as it shows no read date.
+
+    A manifest that is there but cannot be opened (permission denied, a locked
+    file) is different: its ``unread`` list is unknown, not empty. It yields
+    nothing here either, and a ``file_unreadable`` warning is appended to
+    ``unreadable`` so the run stops at the same gate as a source file that could
+    not be read. Trusting an empty list would publish whatever that snapshot
+    left out as deleted."""
     omissions: dict[str, list[dict[str, str]]] = {}
     for source_name in sorted(config.live_sources):
         source = config.live_sources[source_name]
@@ -149,7 +158,21 @@ def snapshot_omissions(config: Config) -> dict[str, list[dict[str, str]]]:
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            continue
+        except OSError as exc:
+            if unreadable is not None:
+                unreadable.append(
+                    ParseWarning(
+                        file=_SNAPSHOT_MANIFEST,
+                        message=(
+                            f"could not read the snapshot manifest of live source '{source_name}' in "
+                            f"repo '{source.repo}' ({exc.strerror or exc}); the objects its last read "
+                            f"left out are unknown, so the files there are not a complete read"
+                        ),
+                        category="file_unreadable",
+                    )
+                )
             continue
         if not snapshot_is_of(manifest, source.server, source.database):
             continue

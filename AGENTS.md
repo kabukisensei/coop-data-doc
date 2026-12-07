@@ -388,7 +388,9 @@ object, or when the object is left out of what is documented (the `exclude` or
 folder selection of every repo that reads its file, which can be a second repo over
 the same folder; `ignore_schemas`; `include_schemas`). An object dropped from the
 database is not listed at all: its file is removed and the docs drop it as a
-deletion. `renamed` modules are
+deletion. A manifest that is there but cannot be opened (permission denied, a
+locked file) leaves that list unknown, so it is reported as `file_unreadable` on
+`.coop-data-doc-snapshot.json` and rejects publication the same way. `renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list
 its dependencies and the lineage is not cross-checked. A snapshot sees what a repo
