@@ -151,7 +151,9 @@ def build_graph(
     # A manifest that is there but cannot be opened leaves that list unknown: it
     # is a `file_unreadable` omission and stops the run at the gate just below.
     # A manifest a snapshot rewrote since the crawl began is not the one the
-    # crawled files belong to: `crawl_incomplete`, the hard stop just below.
+    # crawled files belong to, and one a snapshot left unfinished (no taken_at)
+    # describes a folder part way through a write: both are `crawl_incomplete`,
+    # the hard stop just below.
     manifest_unreadable: list[ParseWarning] = []
     snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled)
     warnings += manifest_unreadable

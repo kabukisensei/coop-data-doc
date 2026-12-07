@@ -394,7 +394,11 @@ locked file) leaves that list unknown, so it is reported as `file_unreadable` on
 files and that list from one snapshot: when a snapshot rewrites the manifest while a
 `scan` / `build` / `check` is crawling (it started or finished in between), that run is
 rejected with `crawl_incomplete` on `.coop-data-doc-snapshot.json` (exit 2, the published
-docs stay); run it again. `renamed` modules are
+docs stay); run it again. A snapshot that stopped part way (its last write failed, it
+was killed) leaves the manifest it starts with, which has `"taken_at": null` and no
+`unread` list, and may already have removed files: every later `scan` / `build` /
+`check` is rejected the same way (`crawl_incomplete`) until a `snapshot` finishes.
+`renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list
 its dependencies and the lineage is not cross-checked. A snapshot sees what a repo

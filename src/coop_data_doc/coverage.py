@@ -173,6 +173,15 @@ def snapshot_omissions(
     not be read. Trusting an empty list would publish whatever that snapshot
     left out as deleted.
 
+    A manifest with no ``taken_at`` is the one a snapshot puts down before it
+    writes and removes files; the finished one replaces it last. Found by a run,
+    it means a snapshot is still writing or stopped part way (its last write
+    failed, it was killed): files that were to go may be gone already, and the
+    ``unread`` list that would say which of them the database still has was never
+    written. It is recognized before the server and database are compared, since
+    it names neither, and yields nothing plus a ``crawl_incomplete`` warning in
+    ``unreadable``: the run is rejected until a snapshot finishes.
+
     ``crawled`` is ``snapshot_generations`` as it was before this run's crawl. A
     manifest whose text is no longer that one was rewritten while the crawl ran:
     a snapshot started or finished in between, so the files the crawl listed and
@@ -226,6 +235,29 @@ def snapshot_omissions(
         try:
             manifest = json.loads(text) if text is not None else None
         except ValueError:
+            continue
+        if (
+            isinstance(manifest, dict)
+            and isinstance(manifest.get("files"), list)
+            and manifest.get("taken_at") is None
+        ):
+            # The manifest a snapshot puts down before it writes and removes files.
+            # It names no server or database, so it has to be recognized before
+            # the check below, which would pass over it as someone else's.
+            if unreadable is not None:
+                unreadable.append(
+                    ParseWarning(
+                        file=_SNAPSHOT_MANIFEST,
+                        message=(
+                            f"the last snapshot of live source '{source_name}' in repo '{source.repo}' "
+                            f"did not finish (its manifest has no taken_at): files may already be "
+                            f"removed or not yet written, and the objects it could not read are not "
+                            f"recorded, so the files there are not a complete read. Run "
+                            f"`coop-data-doc snapshot` again"
+                        ),
+                        category="crawl_incomplete",
+                    )
+                )
             continue
         if not snapshot_is_of(manifest, source.server, source.database):
             continue

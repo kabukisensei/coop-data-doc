@@ -1324,3 +1324,69 @@ def test_the_unread_list_is_refused_when_the_manifest_is_not_the_one_the_crawl_b
 
     # Without the crawl's generation (a caller that does not crawl) the list is read as it is.
     assert snapshot_omissions(config) == listed
+
+
+def test_a_snapshot_whose_last_manifest_write_failed_is_not_a_complete_read(tmp_path: Path, monkeypatch):
+    """The writer removed the unread view's file and then failed to write the
+    finished manifest. What is left is its pending manifest (no taken_at, no
+    server or database, no unread list). A later, separate build must not publish
+    the missing view as deleted."""
+    from coop_data_doc.cli import build_graph
+    from coop_data_doc.coverage import snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+
+    folder = tmp_path / "live" / "warehouse"
+    real = live.atomic_write_text
+
+    def fail_the_finished_manifest(path, text):
+        if Path(path).name == live.MANIFEST and json.loads(text)["taken_at"] is not None:
+            raise OSError("disk full")
+        real(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(live, "atomic_write_text", fail_the_finished_manifest)
+        with pytest.raises(live.LiveError, match="disk full"):
+            take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    # the view's file is gone already; the manifest is the writer's pending one
+    assert not (folder / UNREAD_FILE).exists()
+    pending = json.loads((folder / live.MANIFEST).read_text(encoding="utf-8"))
+    assert pending["taken_at"] is None and UNREAD_FILE in pending["files"]
+    assert not {"server", "database", "unread"} & set(pending)
+
+    # No snapshot is running: this is a standalone run, long after.
+    config = Config.load(config_path)
+    found: list = []
+    assert snapshot_omissions(config, found) == {}
+    assert [(w.category, w.file) for w in found] == [("crawl_incomplete", live.MANIFEST)]
+    assert "dev_wh" in found[0].message and "did not finish" in found[0].message
+    graph, warnings = build_graph(config)
+    assert [w.file for w in warnings if w.category == "crawl_incomplete"] == [live.MANIFEST]
+    assert graph.coverage["observed"] == "degraded" and not graph.nodes
+
+    rejected = f"crawl_incomplete: {live.MANIFEST}"
+    for args in (["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"scan rejected: {rejected}" in result.output, result.output
+    for args in (["check"], ["check", "--lenient"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"check: {rejected}" in result.output, result.output
+    assert published_docs(tmp_path) == published  # the view's page is still there
+
+    # A snapshot that finishes replaces the pending manifest. The view is still
+    # unread, and now that is on record: the ordinary omission.
+    take(config_path, partial_read(), now=NOW + timedelta(days=2))
+    result = run(["build", "--non-interactive"], tmp_path)
+    assert result.exit_code == 2 and f"snapshot_object_unread: {UNREAD_FILE}" in result.output
+    assert "crawl_incomplete" not in result.output
+    assert published_docs(tmp_path) == published
+
+    # Readable again: the docs build, with the view.
+    take(config_path, whole_read(), now=NOW + timedelta(days=3))
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
+    assert run(["check"], tmp_path).exit_code == 0
