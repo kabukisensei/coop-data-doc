@@ -1179,3 +1179,59 @@ def test_a_manifest_that_cannot_be_opened_is_not_an_empty_unread_list(tmp_path: 
     (tmp_path / "live" / "warehouse" / live.MANIFEST).unlink()
     found: list = []
     assert snapshot_omissions(Config.load(config_path), found) == {} and found == []
+
+
+def test_an_oversized_file_elsewhere_does_not_hide_an_unread_object(tmp_path: Path, monkeypatch):
+    """A recorded unread view beside an unrelated oversized SQL file: both are
+    reported, by a standalone check and build, and nothing is published."""
+    from coop_data_doc import crawler
+    from coop_data_doc.cli import build_graph
+
+    config_path = estate(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text.replace(
+            "live_sources:", '  scripts:\n    path: ./scripts\n    include: ["**/*.sql"]\nlive_sources:'
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "small.sql").write_text("CREATE VIEW dbo.v_small AS SELECT 1 AS x;\n", "utf-8")
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    monkeypatch.setattr(crawler, "MAX_FILE_BYTES", 4096)
+    (tmp_path / "scripts" / "big.sql").write_text("-- padding\n" * 500, encoding="utf-8")
+
+    graph, warnings = build_graph(Config.load(config_path))
+    gate = [
+        (w.category, w.file) for w in warnings if w.category in ("file_too_large", "snapshot_object_unread")
+    ]
+    assert gate == [("file_too_large", "big.sql"), ("snapshot_object_unread", UNREAD_FILE)]
+    assert not graph.nodes  # still a stop before parsing, as for any file the crawl left out
+    assert graph.coverage["observed"] == "degraded"
+
+    for args, prefix in (
+        (["check"], "check"),
+        (["check", "--lenient"], "check"),
+        (["build", "--non-interactive"], "scan rejected"),
+        (["build", "--non-interactive", "--strict"], "scan rejected"),
+    ):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2, result.output
+        assert f"{prefix}: file_too_large: big.sql" in result.output, result.output
+        assert f"{prefix}: snapshot_object_unread: {UNREAD_FILE}" in result.output, result.output
+    assert published_docs(tmp_path) == published
+
+    # A crawl that itself fails is still the hard stop it was: nothing is parsed.
+    def broken_walk(root, **kwargs):
+        kwargs["onerror"](PermissionError(13, "denied", str(root)))
+        return iter(())
+
+    monkeypatch.setattr(crawler.os, "walk", broken_walk)
+    graph, warnings = build_graph(Config.load(config_path))
+    assert "crawl_incomplete" in {w.category for w in warnings} and not graph.nodes
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+    assert published_docs(tmp_path) == published

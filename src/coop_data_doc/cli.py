@@ -150,14 +150,22 @@ def build_graph(
     snapshot_unread = snapshot_omissions(config, manifest_unreadable)
     warnings += manifest_unreadable
     graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread)
-    if any(w.category in OMISSION_CATEGORIES for w in warnings):
+    if any(w.category == "crawl_incomplete" for w in warnings):
+        # the crawl itself failed: the hard stop it always was
         return graph, warnings
+    # The crawl finished. A file it had to leave out (unreadable, oversized, a
+    # symlink escape, the manifest above) still stops the run before parsing,
+    # but only once the snapshot's own omissions have joined the warnings: an
+    # oversized file elsewhere must not hide an object the snapshot could not read.
+    file_omitted = any(w.category in OMISSION_CATEGORIES for w in warnings)
     # An object a live snapshot listed but could not read has no file, so the
-    # crawl is silent about it. Its warning joins after the crawl's own gate:
-    # the files that were read are complete and still parse (the setup wizard
+    # crawl is silent about it. On its own it does not stop the parse: the
+    # files that were read are complete and still parse (the setup wizard
     # reads its schema choices from this graph), while run_pipeline and the
     # publication gate treat it as the source omission it is.
     warnings += snapshot_omission_warnings(config, snapshot_unread)
+    if file_omitted:
+        return graph, warnings
 
     sql_entries = inventory.by_kind(FileKind.SQL_FILE)
     _log.debug("parsing %d SQL files (dialect=%s)", len(sql_entries), config.sql_dialect)
