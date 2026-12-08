@@ -372,6 +372,33 @@ def test_if_older_than_skips_a_fresh_snapshot_without_connecting(tmp_path: Path)
     assert not stale.skipped and stale.taken_at == "2026-12-01T06:01:00Z"
 
 
+def test_a_manifest_with_a_utf8_bom_is_still_the_snapshots_own(tmp_path: Path):
+    """Windows tools write a byte-order mark. The offline pipeline reads past it
+    (``coverage``), so ``snapshot`` must too: the folder is still its own, and the
+    manifest's age still lets ``--if-older-than`` skip a fresh read."""
+    config_path = workspace(tmp_path)
+    take(config_path)
+    folder = tmp_path / "live" / "warehouse"
+    path = folder / live.MANIFEST
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+    manifest = live.read_manifest(folder)
+    assert manifest is not None and manifest["taken_at"] == "2026-11-24T06:00:00Z"
+    assert live.age_days(folder, NOW + timedelta(days=1)) == 1
+
+    def never(source):
+        raise AssertionError("connected although the snapshot is fresh")
+
+    fresh = live.snapshot_source(
+        load(config_path), "dev_wh", connect=never, now=NOW + timedelta(days=1), if_older_than=7
+    )
+    assert fresh.skipped and fresh.taken_at == "2026-11-24T06:00:00Z"
+    # A read over the BOM manifest is not refused as a foreign folder.
+    again = take(config_path, now=NOW + timedelta(days=8), if_older_than=7)
+    assert not again.skipped and again.taken_at == "2026-12-02T06:00:00Z"
+    assert not path.read_bytes().startswith(b"\xef\xbb\xbf")  # the writer itself writes none
+
+
 def _repoint(config_path: Path, **fields: str) -> None:
     text = config_path.read_text(encoding="utf-8")
     for key, value in fields.items():
@@ -979,10 +1006,10 @@ def test_the_docs_say_which_day_dev_was_read_and_count_no_power_bi_links(tmp_pat
 
     # a manifest that cannot be read shows no date at all
     (tmp_path / "live" / "warehouse" / ".coop-data-doc-snapshot.json").write_text("{", encoding="utf-8")
-    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
-    assert "read from the dev database" not in (tmp_path / "data-docs" / "index.md").read_text(
-        encoding="utf-8"
-    )
+    # (it fails closed: its unread list is unknown, so the build is rejected and
+    # the docs published before it, with their date, stay)
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+    assert (tmp_path / "data-docs" / "graph.json").read_bytes() == first
 
 
 def test_cli_reports_a_missing_source_and_no_sources(tmp_path: Path):
@@ -1988,3 +2015,120 @@ def test_an_unfinished_snapshot_of_one_source_does_not_hide_what_another_source_
     assert "snapshot_object_unread" not in {w.category for w in warnings}
     assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
     assert published_docs(tmp_path) == published
+
+
+# --------------------------------------------------------------------------
+# A manifest that is there but corrupt: its unread list is unknown, not empty.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"\xff\xfe{\x00", b"", b"{", b"[]"],
+    ids=["invalid-utf8", "empty", "truncated-json", "not-an-object"],
+)
+def test_a_manifest_that_is_there_but_corrupt_stops_the_run_like_an_unreadable_one(
+    tmp_path: Path, content: bytes
+):
+    from coop_data_doc.coverage import snapshot_generations, snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    # The next read leaves the view out; then its manifest is damaged on disk.
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    manifest = tmp_path / "live" / "warehouse" / live.MANIFEST
+    manifest.write_bytes(content)
+
+    graph, _, warnings = run_pipeline(Config.load(config_path), interactive=False)
+    unreadable = [w for w in warnings if w.category == "file_unreadable"]
+    assert [w.file for w in unreadable] == [live.MANIFEST]
+    assert "dev_wh" in unreadable[0].message
+    assert graph.coverage["observed"] == "degraded"
+    rejected = f"file_unreadable: {live.MANIFEST}"
+    for args in (["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"scan rejected: {rejected}" in result.output, result.output
+    for args in (["check"], ["check", "--lenient"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"check: {rejected}" in result.output, result.output
+    # the view is not published as deleted
+    assert published_docs(tmp_path) == published
+
+    # A corrupt manifest before the crawl is never "no manifest" after it.
+    config = Config.load(config_path)
+    crawled = snapshot_generations(config)
+    assert crawled["dev_wh"] is not None
+    manifest.unlink()
+    found: list = []
+    assert snapshot_omissions(config, found, crawled) == {}
+    assert [(w.category, w.file) for w in found] == [("crawl_incomplete", live.MANIFEST)]
+
+
+def test_a_manifest_with_a_utf8_bom_is_read_as_before(tmp_path: Path):
+    """Windows tools write a byte-order mark; the manifest still counts."""
+    config_path = estate(tmp_path)
+    manifest = tmp_path / "live" / "warehouse" / live.MANIFEST
+    take(config_path, whole_read())
+    manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    graph = json.loads((tmp_path / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    assert graph["coverage"]["sources"]["warehouse"]["live_snapshot"] == "2026-11-24"
+    published = published_docs(tmp_path)
+
+    # A partial read with a BOM still reports what it left out, exactly as without one.
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    plain = run(["build", "--non-interactive"], tmp_path)
+    manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+    _, summary, unread = evidence(config_path)
+    assert [(w.file, w.category) for w in unread] == [(UNREAD_FILE, "snapshot_object_unread")]
+    assert summary["complete"] is False
+    with_bom = run(["build", "--non-interactive"], tmp_path)
+    assert plain.exit_code == with_bom.exit_code == 2
+    assert f"scan rejected: snapshot_object_unread: {UNREAD_FILE}" in with_bom.output, with_bom.output
+    assert "file_unreadable" not in with_bom.output
+    assert published_docs(tmp_path) == published
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_a_filesystem_without_inode_numbers_still_removes_a_dropped_file(monkeypatch, case_sensitive: bool):
+    """``os.stat`` reports ``st_ino == 0`` on some filesystems (a Windows fallback,
+    some virtual ones). Every file then looks like every other by device and inode,
+    so a dropped object's file must not be taken for a current one; and the current
+    file is still never unlinked under another spelling of its name."""
+    monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
+
+    def no_inode(self):
+        self._key()  # still FileNotFoundError when nothing is there
+        return SimpleNamespace(st_dev=0, st_ino=0)
+
+    monkeypatch.setattr(MemoryPath, "stat", no_inode)
+    files = MemoryFiles(case_sensitive)
+    folder = MemoryPath(files)
+
+    def snapshot(catalog: live.Catalog) -> live.SnapshotResult:
+        return live.write_snapshot("dev_wh", load_source(), folder, catalog, NOW)
+
+    assert snapshot(_renamed_only_in_case("Widget", "Gadget")).removed == 0
+
+    # Renamed only in case: the current file is never unlinked. Without inode
+    # numbers only the case-folded names are left to go by, so the old spelling is
+    # taken for the current file and kept (where the filesystem tells the two
+    # apart, that leaves the old spelling's file in place: kept, never guessed away).
+    renamed = snapshot(_renamed_only_in_case("widget", "gadget"))
+    assert renamed.removed == 0 and files.unlinked == []
+    assert (folder / "Tables/dbo.widget.sql").read_text() == (
+        "CREATE TABLE [dbo].[widget] (\n    [id] int NOT NULL\n);\n"
+    )
+    assert (folder / "Views/dbo.gadget.sql").exists() and (folder / _STEADY).exists()
+
+    # Dropped: its current file goes, the other objects' files stay.
+    catalog = _renamed_only_in_case("widget", "gadget")
+    catalog.objects = [o for o in catalog.objects if o[2] != "widget"]
+    dropped = snapshot(catalog)
+    assert dropped.removed == 1
+    assert files.unlinked == ["Tables/dbo.widget.sql"]
+    assert not (folder / "Tables/dbo.widget.sql").exists()
+    assert (folder / "Views/dbo.gadget.sql").exists() and (folder / _STEADY).exists()

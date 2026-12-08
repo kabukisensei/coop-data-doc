@@ -24,6 +24,10 @@ OMISSION_CATEGORIES = frozenset(
 # the offline pipeline never loads the database-connected module.
 _SNAPSHOT_MANIFEST = ".coop-data-doc-snapshot.json"
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# The generation of a manifest that is there but is not UTF-8 text. It starts with
+# a lone surrogate, which no strict decode yields, so it equals no manifest's text
+# and is never ``None`` (no manifest).
+_UNDECODABLE_MANIFEST = "\udcff not UTF-8 text"
 # Where `snapshot` writes each kind of object, and its file-name escape (%XX per
 # UTF-8 byte). Named here for the same reason; a test holds both to live.py's.
 _SNAPSHOT_FOLDERS = {
@@ -126,7 +130,8 @@ def snapshot_generations(config: Config) -> dict[str, int | str | None]:
     (``_snapshot_generation``), so the same generation on both sides of the crawl
     means the files the crawl listed and the ``unread`` list are one snapshot's.
     ``None``: no manifest that can be read as text (not there, or it cannot be
-    opened)."""
+    opened). A manifest that is there but is not UTF-8 text is never ``None``:
+    it is not "no manifest". A UTF-8 byte-order mark is read past."""
     generations: dict[str, int | str | None] = {}
     for source_name in sorted(config.live_sources):
         repo = config.repos.get(config.live_sources[source_name].repo)
@@ -134,10 +139,26 @@ def snapshot_generations(config: Config) -> dict[str, int | str | None]:
             continue
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
-            generations[source_name] = _snapshot_generation(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            generations[source_name] = _snapshot_generation(path.read_text(encoding="utf-8-sig"))
+        except ValueError:  # UnicodeDecodeError: there, but not text
+            generations[source_name] = _UNDECODABLE_MANIFEST
+        except OSError:
             generations[source_name] = None
     return generations
+
+
+def _manifest_unreadable(source_name: str, repo: str, why: object) -> ParseWarning:
+    """The ``file_unreadable`` warning for a live source's manifest that is there
+    but whose ``unread`` list cannot be read (``snapshot_omissions``)."""
+    return ParseWarning(
+        file=_SNAPSHOT_MANIFEST,
+        message=(
+            f"could not read the snapshot manifest of live source '{source_name}' in "
+            f"repo '{repo}' ({why}); the objects its last read "
+            f"left out are unknown, so the files there are not a complete read"
+        ),
+        category="file_unreadable",
+    )
 
 
 def snapshot_omissions(
@@ -158,16 +179,18 @@ def snapshot_omissions(
     read the file (any repo whose root holds it, by that repo's include and
     exclude globs on the path relative to its root, not only the live source's
     own repo) and the schema passes ``ignore_schemas`` / ``include_schemas``
-    (the rule ``prune_schemas`` applies). A manifest that is not there, is not
-    JSON, or that another server or database wrote, says nothing about this
-    database and yields nothing, as it shows no read date.
+    (the rule ``prune_schemas`` applies). A manifest that is not there, or that
+    another server or database wrote, says nothing about this database and
+    yields nothing, as it shows no read date. A UTF-8 byte-order mark (Windows
+    tools write one) is read past.
 
     A manifest that is there but cannot be opened (permission denied, a locked
-    file) is different: its ``unread`` list is unknown, not empty. It yields
-    nothing here either, and a ``file_unreadable`` warning is appended to
-    ``unreadable`` so the run stops at the same gate as a source file that could
-    not be read. Trusting an empty list would publish whatever that snapshot
-    left out as deleted.
+    file), is not UTF-8 text, or is not a JSON object (empty, truncated) is
+    different: its ``unread`` list is unknown, not empty. It yields nothing here
+    either, and a ``file_unreadable`` warning is appended to ``unreadable`` so
+    the run stops at the same gate as a source file that could not be read.
+    Trusting an empty list would publish whatever that snapshot left out as
+    deleted.
 
     A manifest with no ``taken_at`` is the one a snapshot puts down before it
     writes and removes files; the finished one replaces it last. Found by a run,
@@ -208,22 +231,16 @@ def snapshot_omissions(
             continue
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
-            text: str | None = path.read_text(encoding="utf-8")
-        except (FileNotFoundError, NotADirectoryError, ValueError):
+            text: str | None = path.read_text(encoding="utf-8-sig")
+        except (FileNotFoundError, NotADirectoryError):
             text = None
+        except ValueError:  # UnicodeDecodeError: there, but not text
+            if unreadable is not None:
+                unreadable.append(_manifest_unreadable(source_name, source.repo, "not UTF-8 text"))
+            continue
         except OSError as exc:
             if unreadable is not None:
-                unreadable.append(
-                    ParseWarning(
-                        file=_SNAPSHOT_MANIFEST,
-                        message=(
-                            f"could not read the snapshot manifest of live source '{source_name}' in "
-                            f"repo '{source.repo}' ({exc.strerror or exc}); the objects its last read "
-                            f"left out are unknown, so the files there are not a complete read"
-                        ),
-                        category="file_unreadable",
-                    )
-                )
+                unreadable.append(_manifest_unreadable(source_name, source.repo, exc.strerror or exc))
             continue
         if crawled is not None and crawled.get(source_name) != _snapshot_generation(text):
             # the one read the list below would come from is not the manifest the
@@ -242,9 +259,16 @@ def snapshot_omissions(
                     )
                 )
             continue
+        if text is None:
+            continue
         try:
-            manifest = json.loads(text) if text is not None else None
+            manifest = json.loads(text)
         except ValueError:
+            manifest = None
+        if not isinstance(manifest, dict):
+            # there, but empty, truncated or not an object: its list is unknown
+            if unreadable is not None:
+                unreadable.append(_manifest_unreadable(source_name, source.repo, "not a JSON object"))
             continue
         if (
             isinstance(manifest, dict)
