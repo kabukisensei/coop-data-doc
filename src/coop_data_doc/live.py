@@ -643,9 +643,13 @@ def dependencies_text(dependencies: list[dict[str, Any]]) -> str:
 
 
 def read_manifest(folder: Path) -> dict[str, Any] | None:
-    """The previous snapshot's manifest, or None when there is none or it can't be read."""
+    """The previous snapshot's manifest, or None when there is none or it can't be read.
+
+    A UTF-8 byte-order mark (Windows tools write one) is read past, as the offline
+    pipeline does (``coverage``): otherwise a manifest a build accepts would make the
+    folder look foreign here and break ``--if-older-than``."""
     try:
-        document = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+        document = json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return document if isinstance(document, dict) and isinstance(document.get("files"), list) else None

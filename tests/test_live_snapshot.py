@@ -372,6 +372,33 @@ def test_if_older_than_skips_a_fresh_snapshot_without_connecting(tmp_path: Path)
     assert not stale.skipped and stale.taken_at == "2026-12-01T06:01:00Z"
 
 
+def test_a_manifest_with_a_utf8_bom_is_still_the_snapshots_own(tmp_path: Path):
+    """Windows tools write a byte-order mark. The offline pipeline reads past it
+    (``coverage``), so ``snapshot`` must too: the folder is still its own, and the
+    manifest's age still lets ``--if-older-than`` skip a fresh read."""
+    config_path = workspace(tmp_path)
+    take(config_path)
+    folder = tmp_path / "live" / "warehouse"
+    path = folder / live.MANIFEST
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+    manifest = live.read_manifest(folder)
+    assert manifest is not None and manifest["taken_at"] == "2026-11-24T06:00:00Z"
+    assert live.age_days(folder, NOW + timedelta(days=1)) == 1
+
+    def never(source):
+        raise AssertionError("connected although the snapshot is fresh")
+
+    fresh = live.snapshot_source(
+        load(config_path), "dev_wh", connect=never, now=NOW + timedelta(days=1), if_older_than=7
+    )
+    assert fresh.skipped and fresh.taken_at == "2026-11-24T06:00:00Z"
+    # A read over the BOM manifest is not refused as a foreign folder.
+    again = take(config_path, now=NOW + timedelta(days=8), if_older_than=7)
+    assert not again.skipped and again.taken_at == "2026-12-02T06:00:00Z"
+    assert not path.read_bytes().startswith(b"\xef\xbb\xbf")  # the writer itself writes none
+
+
 def _repoint(config_path: Path, **fields: str) -> None:
     text = config_path.read_text(encoding="utf-8")
     for key, value in fields.items():
@@ -2052,7 +2079,6 @@ def test_a_manifest_with_a_utf8_bom_is_read_as_before(tmp_path: Path):
     published = published_docs(tmp_path)
 
     # A partial read with a BOM still reports what it left out, exactly as without one.
-    manifest.write_bytes(manifest.read_bytes()[3:])  # (the snapshot writer itself wants none)
     take(config_path, partial_read(), now=NOW + timedelta(days=1))
     plain = run(["build", "--non-interactive"], tmp_path)
     manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
