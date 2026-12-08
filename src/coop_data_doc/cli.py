@@ -136,8 +136,9 @@ def build_graph(
     graph = LineageGraph()
     # A spinner (not a silent call) so the crawl — the first, fully blocking
     # stage — visibly shows activity instead of looking frozen on a slow estate.
-    # Each live snapshot's manifest as it is before the crawl: the read of its
-    # unread list below is refused when a snapshot rewrote it in the meantime.
+    # Each live snapshot's generation as it is before the crawl: the read of its
+    # unread list below is refused when a snapshot rewrote the manifest in the
+    # meantime (every write of it carries a generation of its own).
     snapshot_crawled = snapshot_generations(config)
     with progress.spinner("Crawling repos"):
         inventory, warnings = crawl(config)

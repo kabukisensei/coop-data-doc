@@ -124,31 +124,55 @@ def _repos_selecting(config: Config, folder: Path, file: str) -> list[str]:
     return selecting
 
 
-def snapshot_generations(config: Config) -> dict[str, str | None]:
-    """The text of each live source's snapshot manifest as it is now, by source name.
+def _snapshot_generation(text: str | None) -> int | str | None:
+    """What tells this write of a snapshot manifest from every other write of it.
+
+    The ``generation`` number the snapshot writer gives each manifest it writes,
+    the unfinished one included: no two writes into a folder share it. The text
+    does not do that on its own, since ``taken_at`` is to the second and a second
+    snapshot of an unchanged database within that second writes the same text. A
+    manifest without the number (a tool from before it wrote it, or text that is
+    not a JSON object) has only its text to go by, so that is what is compared
+    for it; it never equals a number. ``None``: no manifest text."""
+    if text is None:
+        return None
+    try:
+        manifest = json.loads(text)
+    except ValueError:
+        return text
+    generation = manifest.get("generation") if isinstance(manifest, dict) else None
+    if isinstance(generation, int) and not isinstance(generation, bool):
+        return generation
+    return text
+
+
+def snapshot_generations(config: Config) -> dict[str, int | str | None]:
+    """The generation of each live source's snapshot manifest as it is now, by source name.
 
     Taken BEFORE the crawl and handed to ``snapshot_omissions`` after it. Every
     snapshot rewrites the manifest before it touches a file and again when it is
-    done, so the same text on both sides of the crawl means the files the crawl
-    listed and the ``unread`` list are one snapshot's. ``None``: no manifest that
-    can be read as text (not there, or it cannot be opened)."""
-    texts: dict[str, str | None] = {}
+    done, each time with a ``generation`` no earlier write has
+    (``_snapshot_generation``), so the same generation on both sides of the crawl
+    means the files the crawl listed and the ``unread`` list are one snapshot's.
+    ``None``: no manifest that can be read as text (not there, or it cannot be
+    opened)."""
+    generations: dict[str, int | str | None] = {}
     for source_name in sorted(config.live_sources):
         repo = config.repos.get(config.live_sources[source_name].repo)
         if repo is None:
             continue
         path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
         try:
-            texts[source_name] = path.read_text(encoding="utf-8")
+            generations[source_name] = _snapshot_generation(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            texts[source_name] = None
-    return texts
+            generations[source_name] = None
+    return generations
 
 
 def snapshot_omissions(
     config: Config,
     unreadable: list[ParseWarning] | None = None,
-    crawled: dict[str, str | None] | None = None,
+    crawled: dict[str, int | str | None] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Objects each live source's last read listed but could not read, by repo key.
 
@@ -183,11 +207,13 @@ def snapshot_omissions(
     ``unreadable``: the run is rejected until a snapshot finishes.
 
     ``crawled`` is ``snapshot_generations`` as it was before this run's crawl. A
-    manifest whose text is no longer that one was rewritten while the crawl ran:
-    a snapshot started or finished in between, so the files the crawl listed and
-    this ``unread`` list are not one snapshot's. A recovery that finishes right
-    after the crawl would otherwise hand an empty list to an inventory that lacks
-    the object, and the object would be published as deleted. Such a source
+    manifest whose generation is no longer that one was rewritten while the crawl
+    ran: a snapshot started or finished in between, so the files the crawl listed
+    and this ``unread`` list are not one snapshot's. A recovery that finishes
+    right after the crawl would otherwise hand an empty list to an inventory that
+    lacks the object, and the object would be published as deleted. It is the
+    generation that is compared, not the text: a recovery within the second of
+    the snapshot the run began under writes the same text. Such a source
     yields nothing and a ``crawl_incomplete`` warning is appended to
     ``unreadable``: the run is rejected and the next one reads one snapshot."""
     omissions: dict[str, list[dict[str, str]]] = {}
@@ -215,7 +241,7 @@ def snapshot_omissions(
                     )
                 )
             continue
-        if crawled is not None and crawled.get(source_name) != text:
+        if crawled is not None and crawled.get(source_name) != _snapshot_generation(text):
             # the one read the list below would come from is not the manifest the
             # crawl started under: never pair a newer list with an older inventory
             if unreadable is not None:

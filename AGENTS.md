@@ -335,8 +335,9 @@ Azure CLI (`az account get-access-token`); it is never printed or logged.
   `Functions/`, `Triggers/` with one `<schema>.<name>.sql` each (modules as stored;
   a table as a plain `CREATE TABLE` of its columns), `Dependencies.json` (the
   `sqlsc dependencies` shape, picked up without a `catalog_dependencies` entry) and
-  `.coop-data-doc-snapshot.json` (the manifest: `taken_at`, counts, `unread`,
-  `renamed`, `files`).
+  `.coop-data-doc-snapshot.json` (the manifest: `taken_at`, `generation`, counts,
+  `unread`, `renamed`, `files`). `generation` is a number every write of the manifest
+  gets for itself and that only grows within a folder; `taken_at` is to the second.
 - **The docs show the day of the read.** A live source's repo carries
   `live_snapshot: "YYYY-MM-DD"` (UTC day of the manifest's `taken_at`) under
   `coverage.sources.<repo>` in `graph.json` / `manifest.json`, and the index page's
@@ -394,7 +395,10 @@ locked file) leaves that list unknown, so it is reported as `file_unreadable` on
 files and that list from one snapshot: when a snapshot rewrites the manifest while a
 `scan` / `build` / `check` is crawling (it started or finished in between), that run is
 rejected with `crawl_incomplete` on `.coop-data-doc-snapshot.json` (exit 2, the published
-docs stay); run it again. A snapshot that stopped part way (its last write failed, it
+docs stay); run it again. The manifest's `generation` is what is compared across the
+crawl, so a second snapshot within the same second, whose manifest is otherwise the
+same text, is still a different one (a manifest from a version that wrote no
+`generation` is compared by its text). A snapshot that stopped part way (its last write failed, it
 was killed) leaves the manifest it starts with, which has `"taken_at": null` and no
 `unread` list, and may already have removed files: every later `scan` / `build` /
 `check` is rejected the same way (`crawl_incomplete`) until a `snapshot` finishes.

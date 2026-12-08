@@ -1390,3 +1390,142 @@ def test_a_snapshot_whose_last_manifest_write_failed_is_not_a_complete_read(tmp_
     assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
     assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
     assert run(["check"], tmp_path).exit_code == 0
+
+
+# --------------------------------------------------------------------------
+# issue #137, review round 4: one snapshot is told from the next by the
+# generation its manifest carries, not by the manifest's text.
+# --------------------------------------------------------------------------
+
+
+def without_generation(manifest: dict) -> dict:
+    return {key: value for key, value in manifest.items() if key != "generation"}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"], ["check"]],
+    ids=["build", "build --strict", "scan", "check"],
+)
+def test_a_recovery_within_the_second_of_the_snapshot_a_run_began_under_does_not_clear_what_its_crawl_missed(
+    tmp_path: Path, monkeypatch, args
+):
+    """The run takes the manifest of a whole read. A partial snapshot lands before
+    its crawl (no file for the view) and a recovery right after it, in the same
+    second as the first read: the manifest is the same text again, with an empty
+    unread list, but it is not the snapshot the crawl listed."""
+    from coop_data_doc import cli
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    folder = tmp_path / "live" / "warehouse"
+    began_under = json.loads((folder / live.MANIFEST).read_text(encoding="utf-8"))
+
+    real = cli.crawl
+    crawls = []
+
+    def crawl_between_two_snapshots(config):
+        first = not crawls
+        if first:
+            # this run has taken the manifest's generation; its crawl has not begun
+            take(config_path, partial_read(), now=NOW + timedelta(milliseconds=300))
+        inventory, warnings = real(config)
+        crawls.append({entry.path for entry in inventory.entries if entry.repo_key == "warehouse"})
+        if first:
+            # the recovery finishes right after the crawl, before the manifest is
+            # read for its unread list, and within the second of the first read
+            take(config_path, whole_read(), now=NOW + timedelta(milliseconds=600))
+        return inventory, warnings
+
+    monkeypatch.setattr(cli, "crawl", crawl_between_two_snapshots)
+
+    result = run(args, tmp_path)
+    assert UNREAD_FILE not in crawls[0]  # this run's inventory lacks the view
+    recovered = json.loads((folder / live.MANIFEST).read_text(encoding="utf-8"))
+    assert recovered["unread"] == [] and (folder / UNREAD_FILE).is_file()
+    assert without_generation(recovered) == without_generation(began_under)  # the same text otherwise
+    assert result.exit_code == 2, result.output
+    assert f"crawl_incomplete: {live.MANIFEST}" in result.output, result.output
+    assert published_docs(tmp_path) == published  # the view's page survives
+    assert recovered["generation"] > began_under["generation"]
+
+    # The next run crawls the recovered snapshot from the start and publishes it.
+    assert run(["build", "--non-interactive", "--strict"], tmp_path).exit_code == 0
+    assert UNREAD_FILE in crawls[1]
+    assert "view:dbo.v_region" in json.loads(published_docs(tmp_path)["graph.json"])["nodes"]
+    assert run(["check"], tmp_path).exit_code == 0
+
+
+def test_every_manifest_a_snapshot_writes_has_a_generation_of_its_own(tmp_path: Path, monkeypatch):
+    """Also when the clock does not move between two writes, or steps back."""
+    from types import SimpleNamespace
+
+    config_path = workspace(tmp_path)
+    folder = tmp_path / "live" / "warehouse"
+    real = live.atomic_write_text
+    manifests = []
+
+    def record(path, text):
+        if Path(path).name == live.MANIFEST:
+            manifests.append(json.loads(text))
+        real(path, text)
+
+    monkeypatch.setattr(live, "atomic_write_text", record)
+    monkeypatch.setattr(live, "time", SimpleNamespace(time_ns=lambda: 1_000))
+    take(config_path)
+    take(config_path)  # the same database at the same moment
+    # each snapshot writes the manifest twice: unfinished first, finished last
+    assert [m["taken_at"] for m in manifests] == [None, "2026-11-24T06:00:00Z"] * 2
+    assert [m["generation"] for m in manifests] == [1_000, 1_001, 1_002, 1_003]
+    assert without_generation(manifests[1]) == without_generation(manifests[3])
+    assert live.read_manifest(folder)["generation"] == 1_003
+
+    monkeypatch.setattr(live, "time", SimpleNamespace(time_ns=lambda: 5_000))  # the clock moved on
+    take(config_path)
+    monkeypatch.setattr(live, "time", SimpleNamespace(time_ns=lambda: 10))  # and was set back
+    take(config_path)
+    assert [m["generation"] for m in manifests[4:]] == [5_000, 5_001, 5_002, 5_003]
+
+    # Over a manifest an older tool wrote (no generation): the clock.
+    legacy = without_generation(live.read_manifest(folder))
+    (folder / live.MANIFEST).write_text(json.dumps(legacy, indent=2) + "\n", encoding="utf-8")
+    take(config_path)
+    assert [m["generation"] for m in manifests[8:]] == [10, 11]
+
+
+def test_the_unread_list_is_paired_with_the_crawl_by_generation_not_by_manifest_text(tmp_path: Path):
+    from coop_data_doc.coverage import snapshot_generations, snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, partial_read())
+    config = Config.load(config_path)
+    path = tmp_path / "live" / "warehouse" / live.MANIFEST
+    listed = {"warehouse": [{**UNREAD_VIEW, "file": UNREAD_FILE}]}
+
+    # A second snapshot of the same database at the same moment: the same text
+    # but for the generation, and not the snapshot the crawl began under.
+    first = json.loads(path.read_text(encoding="utf-8"))
+    before = snapshot_generations(config)
+    assert before == {"dev_wh": first["generation"]}
+    take(config_path, partial_read())
+    second = json.loads(path.read_text(encoding="utf-8"))
+    assert without_generation(second) == without_generation(first)
+    found: list = []
+    assert snapshot_omissions(config, found, before) == {}
+    assert [(w.category, w.file) for w in found] == [("crawl_incomplete", live.MANIFEST)]
+    found = []
+    assert snapshot_omissions(config, found, snapshot_generations(config)) == listed and found == []
+
+    # A manifest from before the writer numbered them has only its text to go by.
+    legacy = json.dumps(without_generation(second), indent=2) + "\n"
+    path.write_text(legacy, encoding="utf-8")
+    before = snapshot_generations(config)
+    assert before == {"dev_wh": legacy}
+    assert snapshot_omissions(config, found, before) == listed and found == []
+    # ... and is never taken for the numbered one a snapshot then writes over it.
+    take(config_path, partial_read())
+    assert snapshot_omissions(config, found, before) == {}
+    assert [w.category for w in found] == ["crawl_incomplete"]
