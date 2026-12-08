@@ -404,6 +404,9 @@ same text, is still a different one (a manifest from a version that wrote no
 was killed) leaves the manifest it starts with, which has `"taken_at": null` and no
 `unread` list, and may already have removed files: every later `scan` / `build` /
 `check` is rejected the same way (`crawl_incomplete`) until a `snapshot` finishes.
+With several live sources, one source's manifest being rejected this way does not hide
+what another source's finished snapshot could not read: that run lists both the
+`crawl_incomplete` and each `snapshot_object_unread`.
 `renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list

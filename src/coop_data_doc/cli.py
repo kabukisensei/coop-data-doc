@@ -153,22 +153,27 @@ def build_graph(
     # is a `file_unreadable` omission and stops the run at the gate just below.
     # A manifest a snapshot rewrote since the crawl began is not the one the
     # crawled files belong to, and one a snapshot left unfinished (no taken_at)
-    # describes a folder part way through a write: both are `crawl_incomplete`,
-    # the hard stop just below.
+    # describes a folder part way through a write: both are `crawl_incomplete`
+    # and stop the run before parsing, at the gate below.
     # The day of the read that coverage shows comes from that same read of the
     # manifest, so the date and the unread list are always one snapshot's.
     manifest_unreadable: list[ParseWarning] = []
     snapshot_days: dict[str, str] = {}
     snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled, snapshot_days)
+    # Asked before the manifests' warnings join: those are `crawl_incomplete`
+    # too, but it is another live source's manifest that failed, not the crawl.
+    crawl_failed = any(w.category == "crawl_incomplete" for w in warnings)
     warnings += manifest_unreadable
     graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread, snapshot_days)
-    if any(w.category == "crawl_incomplete" for w in warnings):
+    if crawl_failed:
         # the crawl itself failed: the hard stop it always was
         return graph, warnings
     # The crawl finished. A file it had to leave out (unreadable, oversized, a
     # symlink escape, the manifest above) still stops the run before parsing,
     # but only once the snapshot's own omissions have joined the warnings: an
-    # oversized file elsewhere must not hide an object the snapshot could not read.
+    # oversized file elsewhere, or another live source's manifest that was
+    # rewritten or left unfinished, must not hide an object a snapshot whose
+    # manifest is sound could not read.
     file_omitted = any(w.category in OMISSION_CATEGORIES for w in warnings)
     # An object a live snapshot listed but could not read has no file, so the
     # crawl is silent about it. On its own it does not stop the parse: the

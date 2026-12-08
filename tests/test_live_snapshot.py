@@ -1586,3 +1586,87 @@ def test_the_read_date_in_coverage_is_of_the_snapshot_the_unread_list_came_from(
     graph, _, _ = run_pipeline(Config.load(config_path), interactive=False)
     assert graph.coverage["sources"]["warehouse"]["live_snapshot"] == "2026-11-25"
     assert graph.coverage["observed"] == "degraded"
+
+
+def test_an_unfinished_snapshot_of_one_source_does_not_hide_what_another_source_could_not_read(
+    tmp_path: Path, monkeypatch
+):
+    """Two live sources. One's last snapshot finished and names a view it could not
+    read; the other's stopped part way and left its pending manifest. Both are
+    reported, by a standalone check and build, and nothing is published."""
+    from coop_data_doc import crawler
+    from coop_data_doc.cli import build_graph
+
+    config_path = estate(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    text = text.replace(
+        "live_sources:", '  lake:\n    path: ./live/lake\n    include: ["**/*.sql"]\nlive_sources:'
+    ).replace(
+        "output:",
+        "  dev_lake:\n    server: example.datawarehouse.fabric.microsoft.com\n"
+        "    database: Dev Lakehouse\n    repo: lake\n    environment: dev\noutput:",
+    )
+    config_path.write_text(text, encoding="utf-8")
+
+    def take_lake(**kwargs):
+        conn = FakeConnection(objects=[(1, "bronze", "events", "U ")], modules=[], dependencies=[])
+        return live.snapshot_source(load(config_path), "dev_lake", connect=lambda source: conn, **kwargs)
+
+    take(config_path, whole_read())
+    take_lake(now=NOW)
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+
+    # The warehouse's next read finishes without the view; the lake's does not finish.
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    real = live.atomic_write_text
+
+    def fail_the_finished_manifest(path, text):
+        if Path(path).name == live.MANIFEST and json.loads(text)["taken_at"] is not None:
+            raise OSError("disk full")
+        real(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(live, "atomic_write_text", fail_the_finished_manifest)
+        with pytest.raises(live.LiveError, match="disk full"):
+            take_lake(now=NOW + timedelta(days=1))
+    assert live.read_manifest(tmp_path / "live" / "lake")["taken_at"] is None
+    assert live.read_manifest(tmp_path / "live" / "warehouse")["unread"] == [UNREAD_VIEW]
+
+    graph, warnings = build_graph(Config.load(config_path))
+    gate = [
+        (w.category, w.file) for w in warnings if w.category in ("crawl_incomplete", "snapshot_object_unread")
+    ]
+    assert gate == [("crawl_incomplete", live.MANIFEST), ("snapshot_object_unread", UNREAD_FILE)]
+    assert "dev_lake" in next(w.message for w in warnings if w.category == "crawl_incomplete")
+    assert not graph.nodes  # still a stop before parsing
+    assert graph.coverage["observed"] == "degraded"
+    assert graph.coverage["sources"]["warehouse"]["live_snapshot_unread"] == [
+        {**UNREAD_VIEW, "file": UNREAD_FILE}
+    ]
+
+    for args, prefix in (
+        (["check"], "check"),
+        (["check", "--lenient"], "check"),
+        (["build", "--non-interactive"], "scan rejected"),
+        (["build", "--non-interactive", "--strict"], "scan rejected"),
+        (["scan"], "scan rejected"),
+    ):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2, result.output
+        assert f"{prefix}: crawl_incomplete: {live.MANIFEST}" in result.output, result.output
+        assert f"{prefix}: snapshot_object_unread: {UNREAD_FILE}" in result.output, result.output
+    assert published_docs(tmp_path) == published
+
+    # A crawl that itself fails is still the hard stop it was: it returns at once.
+    def broken_walk(root, **kwargs):
+        kwargs["onerror"](PermissionError(13, "denied", str(root)))
+        return iter(())
+
+    monkeypatch.setattr(crawler.os, "walk", broken_walk)
+    graph, warnings = build_graph(Config.load(config_path))
+    assert "crawl_incomplete" in {w.category for w in warnings} and not graph.nodes
+    assert "snapshot_object_unread" not in {w.category for w in warnings}
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+    assert published_docs(tmp_path) == published
