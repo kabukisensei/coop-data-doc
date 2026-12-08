@@ -95,6 +95,11 @@ _SEVERITY: dict[str, str] = {
     "symlink_escape": "error",
     "file_too_large": "error",
     "file_unreadable": "error",
+    # a live snapshot's manifest names an object the database lists but the read
+    # could not see (no definition or columns visible, or a file-name collision):
+    # it is missing from the docs, not deleted, so it fails the gates like a file
+    # that could not be read
+    "snapshot_object_unread": "error",
     "interactive_unavailable": "warning",
     # expected / cosmetic
     "layer_unclassified": "info",

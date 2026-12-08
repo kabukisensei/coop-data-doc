@@ -174,7 +174,8 @@ Use sibling source and output folders. A strict scan failure preserves previousl
 published graph/diagnostics/pages. An incomplete directory crawl is fatal even
 without `--strict` and stops before parsing or cache updates. Scan/build cache
 writes are deferred until validation passes. File-level omissions (unreadable or
-oversized files, symlink escapes) and semantic-model identity collisions also
+oversized files, symlink escapes, an object a live snapshot listed but could not
+read: `snapshot_object_unread`) and semantic-model identity collisions also
 reject publication in non-strict mode; a parse error inside a readable file stays
 a diagnostic, marks `coverage.observed` as `degraded`, and fails only `--strict`
 and `check`. Successful
@@ -334,13 +335,16 @@ Azure CLI (`az account get-access-token`); it is never printed or logged.
   `Functions/`, `Triggers/` with one `<schema>.<name>.sql` each (modules as stored;
   a table as a plain `CREATE TABLE` of its columns), `Dependencies.json` (the
   `sqlsc dependencies` shape, picked up without a `catalog_dependencies` entry) and
-  `.coop-data-doc-snapshot.json` (the manifest: `taken_at`, counts, `unread`,
-  `renamed`, `files`).
+  `.coop-data-doc-snapshot.json` (the manifest: `taken_at`, `generation`, counts,
+  `unread`, `renamed`, `files`). `generation` is a number every write of the manifest
+  gets for itself and that only grows within a folder; `taken_at` is to the second.
 - **The docs show the day of the read.** A live source's repo carries
   `live_snapshot: "YYYY-MM-DD"` (UTC day of the manifest's `taken_at`) under
   `coverage.sources.<repo>` in `graph.json` / `manifest.json`, and the index page's
   coverage table says "read from the dev database on YYYY-MM-DD". The day only, so a
   second read on one day leaves the docs byte-identical. No readable manifest: no date.
+  The date and the `unread` list a run reports come from one read of the manifest, so
+  they are always the same snapshot's.
 - **All or nothing:** the whole catalog is read before any file is written; a failed
   read leaves the previous snapshot untouched. Only files named in the previous
   manifest are deleted. A folder holding anything a snapshot did not write is refused.
@@ -349,7 +353,8 @@ Azure CLI (`az account get-access-token`); it is never printed or logged.
   least one snapshot was taken.
 - **Exit codes:** `0` done (also when skipped); `1` not configured, not a dev
   source, the extra or driver missing, sign-in or connection failed, or the folder
-  refused. Warnings never change the exit code.
+  refused. Warnings never change the snapshot's exit code; with `--build` the build's
+  own exit code follows (2 when it is rejected, as for an `unread` object above).
 
 **Two live sources (a Warehouse and a Lakehouse).** A three-part reference
 `<database>.<schema>.<name>` joins the object the live source for that database
@@ -375,7 +380,34 @@ reference to it as `cross_database_ambiguous`. Both are advisory warnings.
 ```
 
 `unread` objects are absent from the docs (this sign-in lacks `VIEW DEFINITION`, the
-module is encrypted, or two names differ only by case). `renamed` modules are
+module is encrypted, or two names differ only by case). The database still lists
+them, so they are an omission and not a deletion: while the manifest names one the
+config documents, every later `scan` / `build` / `check` (a separate run included)
+reports it as `snapshot_object_unread` (error severity) on the file it would be in,
+coverage is `observed: degraded` with the entries under
+`coverage.sources.<repo>.live_snapshot_unread`, and publication is rejected with exit 2,
+so the previously published docs stay. It clears when a later snapshot reads the
+object, or when the object is left out of what is documented (the `exclude` or
+folder selection of every repo that reads its file, which can be a second repo over
+the same folder; `ignore_schemas`; `include_schemas`). An object dropped from the
+database is not listed at all: its file is removed and the docs drop it as a
+deletion. A manifest that is there but cannot be opened (permission denied, a
+locked file) leaves that list unknown, so it is reported as `file_unreadable` on
+`.coop-data-doc-snapshot.json` and rejects publication the same way. A run reads the
+files and that list from one snapshot: when a snapshot rewrites the manifest while a
+`scan` / `build` / `check` is crawling (it started or finished in between), that run is
+rejected with `crawl_incomplete` on `.coop-data-doc-snapshot.json` (exit 2, the published
+docs stay); run it again. The manifest's `generation` is what is compared across the
+crawl, so a second snapshot within the same second, whose manifest is otherwise the
+same text, is still a different one (a manifest from a version that wrote no
+`generation` is compared by its text). A snapshot that stopped part way (its last write failed, it
+was killed) leaves the manifest it starts with, which has `"taken_at": null` and no
+`unread` list, and may already have removed files: every later `scan` / `build` /
+`check` is rejected the same way (`crawl_incomplete`) until a `snapshot` finishes.
+With several live sources, one source's manifest being rejected this way does not hide
+what another source's finished snapshot could not read: that run lists both the
+`crawl_incomplete` and each `snapshot_object_unread`.
+`renamed` modules are
 documented under the old name their stored `CREATE` still declares; nothing is
 rewritten (never guess lineage). `dependencies: null` means the platform did not list
 its dependencies and the lineage is not cross-checked. A snapshot sees what a repo

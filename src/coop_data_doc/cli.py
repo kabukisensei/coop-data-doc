@@ -28,7 +28,14 @@ from coop_data_doc.config import (
     ParseWarning,
     render_config_yaml,
 )
-from coop_data_doc.coverage import OMISSION_CATEGORIES, evidence_summary, source_coverage
+from coop_data_doc.coverage import (
+    OMISSION_CATEGORIES,
+    evidence_summary,
+    snapshot_generations,
+    snapshot_omission_warnings,
+    snapshot_omissions,
+    source_coverage,
+)
 from coop_data_doc.crawler import FileKind, crawl
 from coop_data_doc.diagnostics import Diagnostics, severity_of
 from coop_data_doc.folders import (
@@ -129,13 +136,52 @@ def build_graph(
     graph = LineageGraph()
     # A spinner (not a silent call) so the crawl — the first, fully blocking
     # stage — visibly shows activity instead of looking frozen on a slow estate.
+    # Each live snapshot's generation as it is before the crawl: the read of its
+    # unread list below is refused when a snapshot rewrote the manifest in the
+    # meantime (every write of it carries a generation of its own).
+    snapshot_crawled = snapshot_generations(config)
     with progress.spinner("Crawling repos"):
         inventory, warnings = crawl(config)
     progress.line(f"  {len(inventory.entries)} files found")
     _log.debug("crawled %d files across %d repos", len(inventory.entries), len(config.repos))
 
-    graph.coverage = source_coverage(config, inventory, warnings)
-    if any(w.category in OMISSION_CATEGORIES for w in warnings):
+    # What the last live snapshot could not read is read from its manifest ONCE
+    # per run; the coverage and the warnings below both come from this one
+    # answer. A second read could see a snapshot that finished in between and
+    # report nothing for an object this run's crawl did not find.
+    # A manifest that is there but cannot be opened leaves that list unknown: it
+    # is a `file_unreadable` omission and stops the run at the gate just below.
+    # A manifest a snapshot rewrote since the crawl began is not the one the
+    # crawled files belong to, and one a snapshot left unfinished (no taken_at)
+    # describes a folder part way through a write: both are `crawl_incomplete`
+    # and stop the run before parsing, at the gate below.
+    # The day of the read that coverage shows comes from that same read of the
+    # manifest, so the date and the unread list are always one snapshot's.
+    manifest_unreadable: list[ParseWarning] = []
+    snapshot_days: dict[str, str] = {}
+    snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled, snapshot_days)
+    # Asked before the manifests' warnings join: those are `crawl_incomplete`
+    # too, but it is another live source's manifest that failed, not the crawl.
+    crawl_failed = any(w.category == "crawl_incomplete" for w in warnings)
+    warnings += manifest_unreadable
+    graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread, snapshot_days)
+    if crawl_failed:
+        # the crawl itself failed: the hard stop it always was
+        return graph, warnings
+    # The crawl finished. A file it had to leave out (unreadable, oversized, a
+    # symlink escape, the manifest above) still stops the run before parsing,
+    # but only once the snapshot's own omissions have joined the warnings: an
+    # oversized file elsewhere, or another live source's manifest that was
+    # rewritten or left unfinished, must not hide an object a snapshot whose
+    # manifest is sound could not read.
+    file_omitted = any(w.category in OMISSION_CATEGORIES for w in warnings)
+    # An object a live snapshot listed but could not read has no file, so the
+    # crawl is silent about it. On its own it does not stop the parse: the
+    # files that were read are complete and still parse (the setup wizard
+    # reads its schema choices from this graph), while run_pipeline and the
+    # publication gate treat it as the source omission it is.
+    warnings += snapshot_omission_warnings(config, snapshot_unread)
+    if file_omitted:
         return graph, warnings
 
     sql_entries = inventory.by_kind(FileKind.SQL_FILE)
@@ -339,7 +385,10 @@ def _publication_blockers(warnings: list[ParseWarning]) -> list[str]:
     """Failure lines for diagnostics that must stop publication even without --strict:
     source omissions (OMISSION_CATEGORIES) and semantic-model identity collisions.
     Both hide objects the previous generation may document; publishing would read
-    as their deletion and could prune authored intent or cached decisions."""
+    as their deletion and could prune authored intent or cached decisions. An
+    object a live snapshot listed but could not read is such an omission
+    (``snapshot_object_unread``): the previous docs stay until it is read again
+    or left out of what is documented."""
     blockers = OMISSION_CATEGORIES | {"identity_collision"}
     return [f"{w.category}: {w.file}" for w in warnings if w.category in blockers]
 
@@ -412,7 +461,8 @@ def _scan(
     # Validate before publishing any artifacts: a rejected scan must not replace
     # the previous graph while its manifest/pages still describe it. Without
     # --strict only source OMISSIONS (an incomplete crawl, an unreadable or
-    # oversized file, a symlink escape) and identity collisions reject the run:
+    # oversized file, a symlink escape, an object a live snapshot could not
+    # read) and identity collisions reject the run:
     # the objects they hide would otherwise vanish from the docs as if deleted.
     # A parse error inside a readable file stays a diagnostic (the other files
     # are still documented and `coverage.observed` says "degraded"); --strict

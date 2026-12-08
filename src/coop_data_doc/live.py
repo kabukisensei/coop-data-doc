@@ -38,6 +38,7 @@ import os
 import re
 import struct
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -650,6 +651,24 @@ def read_manifest(folder: Path) -> dict[str, Any] | None:
     return document if isinstance(document, dict) and isinstance(document.get("files"), list) else None
 
 
+def next_generation(previous: dict[str, Any] | None) -> int:
+    """The ``generation`` of the next manifest written over ``previous``.
+
+    A number no earlier write of this folder's manifest carries, so two writes are
+    never taken for one: ``taken_at`` is the read's moment to the second, and two
+    snapshots of an unchanged database in one second write the same text without it.
+    It is the clock at the write in nanoseconds (not ``now``, which is the read's
+    moment and a caller's to choose), and one past the previous manifest's when the
+    clock has not moved beyond that (a coarse or stepped-back clock), so within a
+    folder it only ever grows. The offline pipeline compares it across its crawl
+    (``coverage.snapshot_generations``)."""
+    last = (previous or {}).get("generation")
+    clock = time.time_ns()
+    if isinstance(last, int) and not isinstance(last, bool):
+        return max(clock, last + 1)
+    return clock
+
+
 def age_days(folder: Path, now: datetime) -> float | None:
     """Days since the folder's snapshot was taken; None when there is none."""
     manifest = read_manifest(folder)
@@ -692,7 +711,8 @@ def write_snapshot(
     A manifest with no ``taken_at`` goes down first, naming every file of the previous
     and the new snapshot: an interrupted run then leaves a folder that is still ours,
     counts as never taken (so it is retried, not trusted), and still knows which old
-    files to remove. Files follow, then removals, then the finished manifest."""
+    files to remove. Files follow, then removals, then the finished manifest. Both
+    manifests carry a ``generation`` of their own (``next_generation``)."""
     previous = read_manifest(folder)
     foreign = _foreign_entries(folder, previous)
     if foreign:
@@ -707,7 +727,12 @@ def write_snapshot(
     old_files = [f for f in (previous or {}).get("files", []) if isinstance(f, str)]
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        pending = {"version": MANIFEST_VERSION, "taken_at": None, "files": sorted({*old_files, *files})}
+        pending = {
+            "version": MANIFEST_VERSION,
+            "generation": next_generation(previous),
+            "taken_at": None,
+            "files": sorted({*old_files, *files}),
+        }
         atomic_write_text(folder / MANIFEST, json.dumps(pending, indent=2, ensure_ascii=False) + "\n")
         written = 0
         for relative in sorted(files):
@@ -751,6 +776,7 @@ def write_snapshot(
             "server": source.server,
             "database": source.database,
             "environment": source.environment,
+            "generation": next_generation(pending),
             "taken_at": taken_at,
             "counts": dict(sorted(report["counts"].items())),
             "unread": report["unread"],
