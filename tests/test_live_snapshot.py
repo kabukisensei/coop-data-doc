@@ -979,10 +979,10 @@ def test_the_docs_say_which_day_dev_was_read_and_count_no_power_bi_links(tmp_pat
 
     # a manifest that cannot be read shows no date at all
     (tmp_path / "live" / "warehouse" / ".coop-data-doc-snapshot.json").write_text("{", encoding="utf-8")
-    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
-    assert "read from the dev database" not in (tmp_path / "data-docs" / "index.md").read_text(
-        encoding="utf-8"
-    )
+    # (it fails closed: its unread list is unknown, so the build is rejected and
+    # the docs published before it, with their date, stay)
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+    assert (tmp_path / "data-docs" / "graph.json").read_bytes() == first
 
 
 def test_cli_reports_a_missing_source_and_no_sources(tmp_path: Path):
@@ -1987,4 +1987,80 @@ def test_an_unfinished_snapshot_of_one_source_does_not_hide_what_another_source_
     assert "crawl_incomplete" in {w.category for w in warnings} and not graph.nodes
     assert "snapshot_object_unread" not in {w.category for w in warnings}
     assert run(["build", "--non-interactive"], tmp_path).exit_code == 2
+    assert published_docs(tmp_path) == published
+
+
+# --------------------------------------------------------------------------
+# A manifest that is there but corrupt: its unread list is unknown, not empty.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"\xff\xfe{\x00", b"", b"{", b"[]"],
+    ids=["invalid-utf8", "empty", "truncated-json", "not-an-object"],
+)
+def test_a_manifest_that_is_there_but_corrupt_stops_the_run_like_an_unreadable_one(
+    tmp_path: Path, content: bytes
+):
+    from coop_data_doc.coverage import snapshot_generations, snapshot_omissions
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    published = published_docs(tmp_path)
+    assert "view:dbo.v_region" in json.loads(published["graph.json"])["nodes"]
+    # The next read leaves the view out; then its manifest is damaged on disk.
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    manifest = tmp_path / "live" / "warehouse" / live.MANIFEST
+    manifest.write_bytes(content)
+
+    graph, _, warnings = run_pipeline(Config.load(config_path), interactive=False)
+    unreadable = [w for w in warnings if w.category == "file_unreadable"]
+    assert [w.file for w in unreadable] == [live.MANIFEST]
+    assert "dev_wh" in unreadable[0].message
+    assert graph.coverage["observed"] == "degraded"
+    rejected = f"file_unreadable: {live.MANIFEST}"
+    for args in (["build", "--non-interactive"], ["build", "--non-interactive", "--strict"], ["scan"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"scan rejected: {rejected}" in result.output, result.output
+    for args in (["check"], ["check", "--lenient"]):
+        result = run(args, tmp_path)
+        assert result.exit_code == 2 and f"check: {rejected}" in result.output, result.output
+    # the view is not published as deleted
+    assert published_docs(tmp_path) == published
+
+    # A corrupt manifest before the crawl is never "no manifest" after it.
+    config = Config.load(config_path)
+    crawled = snapshot_generations(config)
+    assert crawled["dev_wh"] is not None
+    manifest.unlink()
+    found: list = []
+    assert snapshot_omissions(config, found, crawled) == {}
+    assert [(w.category, w.file) for w in found] == [("crawl_incomplete", live.MANIFEST)]
+
+
+def test_a_manifest_with_a_utf8_bom_is_read_as_before(tmp_path: Path):
+    """Windows tools write a byte-order mark; the manifest still counts."""
+    config_path = estate(tmp_path)
+    manifest = tmp_path / "live" / "warehouse" / live.MANIFEST
+    take(config_path, whole_read())
+    manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+    assert run(["build", "--non-interactive"], tmp_path).exit_code == 0
+    graph = json.loads((tmp_path / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    assert graph["coverage"]["sources"]["warehouse"]["live_snapshot"] == "2026-11-24"
+    published = published_docs(tmp_path)
+
+    # A partial read with a BOM still reports what it left out, exactly as without one.
+    manifest.write_bytes(manifest.read_bytes()[3:])  # (the snapshot writer itself wants none)
+    take(config_path, partial_read(), now=NOW + timedelta(days=1))
+    plain = run(["build", "--non-interactive"], tmp_path)
+    manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+    _, summary, unread = evidence(config_path)
+    assert [(w.file, w.category) for w in unread] == [(UNREAD_FILE, "snapshot_object_unread")]
+    assert summary["complete"] is False
+    with_bom = run(["build", "--non-interactive"], tmp_path)
+    assert plain.exit_code == with_bom.exit_code == 2
+    assert f"scan rejected: snapshot_object_unread: {UNREAD_FILE}" in with_bom.output, with_bom.output
+    assert "file_unreadable" not in with_bom.output
     assert published_docs(tmp_path) == published

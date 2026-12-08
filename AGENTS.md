@@ -392,8 +392,10 @@ folder selection of every repo that reads its file, which can be a second repo o
 the same folder; `ignore_schemas`; `include_schemas`). An object dropped from the
 database is not listed at all: its file is removed and the docs drop it as a
 deletion. A manifest that is there but cannot be opened (permission denied, a
-locked file) leaves that list unknown, so it is reported as `file_unreadable` on
-`.coop-data-doc-snapshot.json` and rejects publication the same way. A run reads the
+locked file), is not UTF-8 text, or is not a JSON object (empty, truncated) leaves
+that list unknown, so it is reported as `file_unreadable` on
+`.coop-data-doc-snapshot.json` and rejects publication the same way. A UTF-8
+byte-order mark on the manifest is read past. A run reads the
 files and that list from one snapshot: when a snapshot rewrites the manifest while a
 `scan` / `build` / `check` is crawling (it started or finished in between), that run is
 rejected with `crawl_incomplete` on `.coop-data-doc-snapshot.json` (exit 2, the published
