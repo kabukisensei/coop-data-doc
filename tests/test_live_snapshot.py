@@ -2064,3 +2064,45 @@ def test_a_manifest_with_a_utf8_bom_is_read_as_before(tmp_path: Path):
     assert f"scan rejected: snapshot_object_unread: {UNREAD_FILE}" in with_bom.output, with_bom.output
     assert "file_unreadable" not in with_bom.output
     assert published_docs(tmp_path) == published
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_a_filesystem_without_inode_numbers_still_removes_a_dropped_file(monkeypatch, case_sensitive: bool):
+    """``os.stat`` reports ``st_ino == 0`` on some filesystems (a Windows fallback,
+    some virtual ones). Every file then looks like every other by device and inode,
+    so a dropped object's file must not be taken for a current one; and the current
+    file is still never unlinked under another spelling of its name."""
+    monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
+
+    def no_inode(self):
+        self._key()  # still FileNotFoundError when nothing is there
+        return SimpleNamespace(st_dev=0, st_ino=0)
+
+    monkeypatch.setattr(MemoryPath, "stat", no_inode)
+    files = MemoryFiles(case_sensitive)
+    folder = MemoryPath(files)
+
+    def snapshot(catalog: live.Catalog) -> live.SnapshotResult:
+        return live.write_snapshot("dev_wh", load_source(), folder, catalog, NOW)
+
+    assert snapshot(_renamed_only_in_case("Widget", "Gadget")).removed == 0
+
+    # Renamed only in case: the current file is never unlinked. Without inode
+    # numbers only the case-folded names are left to go by, so the old spelling is
+    # taken for the current file and kept (where the filesystem tells the two
+    # apart, that leaves the old spelling's file in place: kept, never guessed away).
+    renamed = snapshot(_renamed_only_in_case("widget", "gadget"))
+    assert renamed.removed == 0 and files.unlinked == []
+    assert (folder / "Tables/dbo.widget.sql").read_text() == (
+        "CREATE TABLE [dbo].[widget] (\n    [id] int NOT NULL\n);\n"
+    )
+    assert (folder / "Views/dbo.gadget.sql").exists() and (folder / _STEADY).exists()
+
+    # Dropped: its current file goes, the other objects' files stay.
+    catalog = _renamed_only_in_case("widget", "gadget")
+    catalog.objects = [o for o in catalog.objects if o[2] != "widget"]
+    dropped = snapshot(catalog)
+    assert dropped.removed == 1
+    assert files.unlinked == ["Tables/dbo.widget.sql"]
+    assert not (folder / "Tables/dbo.widget.sql").exists()
+    assert (folder / "Views/dbo.gadget.sql").exists() and (folder / _STEADY).exists()

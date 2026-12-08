@@ -760,11 +760,18 @@ def write_snapshot(
             # names by its own rules (`S` and the long s `ſ` are one name on some, and
             # two to `str.lower`). So the old path is compared with every file of this
             # snapshot the way `samefile` compares two paths, by device and inode.
+            # An inode number of 0 (a Windows fallback, some virtual filesystems) is
+            # no identity: every such file would match every other. Then only the
+            # case-folded names are left, and a name that folds to a current one is
+            # kept: the current file is never unlinked.
             if current is None:
                 stats = [(folder / path).stat() for path in files]
-                current = {(st.st_dev, st.st_ino) for st in stats}
+                current = {(st.st_dev, st.st_ino) for st in stats if st.st_ino != 0}
             own = target.stat()
-            if (own.st_dev, own.st_ino) in current:
+            if own.st_ino != 0:
+                if (own.st_dev, own.st_ino) in current:
+                    continue
+            elif relative.casefold() in {path.casefold() for path in files}:
                 continue
             target.unlink()
             removed += 1
