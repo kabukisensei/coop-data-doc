@@ -1529,3 +1529,60 @@ def test_the_unread_list_is_paired_with_the_crawl_by_generation_not_by_manifest_
     take(config_path, partial_read())
     assert snapshot_omissions(config, found, before) == {}
     assert [w.category for w in found] == ["crawl_incomplete"]
+
+
+def test_the_read_date_in_coverage_is_of_the_snapshot_the_unread_list_came_from(tmp_path: Path, monkeypatch):
+    """A next-day snapshot finishes right after a run read an empty unread list. It
+    leaves every file as it was and lists one new view it could not read. The docs
+    that run publishes are of the first snapshot, and say so: not a complete read
+    under the date of the partial one."""
+    from coop_data_doc import cli
+
+    config_path = estate(tmp_path)
+    take(config_path, whole_read())
+    folder = tmp_path / "live" / "warehouse"
+    files = {k: v for k, v in tree(folder).items() if k != live.MANIFEST}
+    next_day = FakeConnection(
+        objects=[*ESTATE_OBJECTS, (10, "dbo", "v_new", "V ")],
+        modules=[*ESTATE_MODULES, (10, None)],
+        dependencies=ESTATE_DEPENDENCIES,
+    )
+
+    real = cli.snapshot_omissions
+    reads = []
+
+    def read(*args):
+        found = real(*args)
+        reads.append(found)
+        if len(reads) == 1:
+            # the next day's snapshot finishes here: after this run read the manifest
+            take(config_path, next_day, now=NOW + timedelta(days=1))
+        return found
+
+    monkeypatch.setattr(cli, "snapshot_omissions", read)
+
+    result = run(["build", "--non-interactive"], tmp_path)
+    assert reads == [{}]
+    manifest = live.read_manifest(folder)
+    assert manifest["taken_at"] == "2026-11-25T06:00:00Z" and [u["name"] for u in manifest["unread"]] == [
+        "v_new"
+    ]
+    assert {k: v for k, v in tree(folder).items() if k != live.MANIFEST} == files  # no file changed
+    assert result.exit_code == 0, result.output
+    published = published_docs(tmp_path)
+    coverage = json.loads(published["graph.json"])["coverage"]
+    assert coverage["observed"] == "scanned"
+    assert coverage["sources"]["warehouse"]["live_snapshot"] == "2026-11-24"
+    assert "live_snapshot_unread" not in coverage["sources"]["warehouse"]
+    index = published["index.md"].decode("utf-8")
+    assert "read from the dev database on 2026-11-24" in index and "2026-11-25" not in index
+
+    # The next run reads the later snapshot from the start: its date, and its omission.
+    result = run(["build", "--non-interactive"], tmp_path)
+    assert reads[1] == {"warehouse": [{**UNREAD_VIEW, "name": "v_new", "file": "Views/dbo.v_new.sql"}]}
+    assert result.exit_code == 2, result.output
+    assert "scan rejected: snapshot_object_unread: Views/dbo.v_new.sql" in result.output
+    assert published_docs(tmp_path) == published
+    graph, _, _ = run_pipeline(Config.load(config_path), interactive=False)
+    assert graph.coverage["sources"]["warehouse"]["live_snapshot"] == "2026-11-25"
+    assert graph.coverage["observed"] == "degraded"

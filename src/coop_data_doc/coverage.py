@@ -56,35 +56,6 @@ def snapshot_is_of(manifest: object, server: str, database: str) -> bool:
     )
 
 
-def live_snapshot_days(config: Config) -> dict[str, str]:
-    """The day each live source's repo was last read from its dev database, by repo key.
-
-    The day only (``YYYY-MM-DD``, UTC), so a second read on the same day leaves the
-    docs byte-identical. A repo with no readable manifest is left out: an unknown age
-    is never shown as a date. So is a manifest another server or database wrote (the
-    source was repointed and not read again yet): that date is not a read of this
-    database. Two live sources in one repo show the older read."""
-    days: dict[str, str] = {}
-    for name in sorted(config.live_sources):
-        source = config.live_sources[name]
-        key = source.repo
-        repo = config.repos.get(key)
-        if repo is None:
-            continue
-        path = (config.base_dir / Path(repo.path).expanduser()) / _SNAPSHOT_MANIFEST
-        try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            taken = manifest.get("taken_at")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if not snapshot_is_of(manifest, source.server, source.database):
-            continue
-        day = str(taken)[:10] if isinstance(taken, str) else ""
-        if _DAY.fullmatch(day):
-            days[key] = min(day, days.get(key, day))
-    return days
-
-
 def _snapshot_file(schema: str, name: str, kind: str) -> str:
     """The file `snapshot` writes an object to, relative to the source's folder."""
 
@@ -173,6 +144,7 @@ def snapshot_omissions(
     config: Config,
     unreadable: list[ParseWarning] | None = None,
     crawled: dict[str, int | str | None] | None = None,
+    days: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Objects each live source's last read listed but could not read, by repo key.
 
@@ -215,7 +187,19 @@ def snapshot_omissions(
     generation that is compared, not the text: a recovery within the second of
     the snapshot the run began under writes the same text. Such a source
     yields nothing and a ``crawl_incomplete`` warning is appended to
-    ``unreadable``: the run is rejected and the next one reads one snapshot."""
+    ``unreadable``: the run is rejected and the next one reads one snapshot.
+
+    ``days`` receives the day each live source's repo was read from its dev
+    database, by repo key, from the same read of the same manifest the list
+    comes from and only once that manifest has passed every check above. A
+    separate read for the date could open a later snapshot than the one this
+    list is from, and the docs would give a complete read the date of a partial
+    one. The day only (``YYYY-MM-DD``, UTC), so a second read on the same day
+    leaves the docs byte-identical. A source that yields no list above shows no
+    date either: an unknown age is never shown as a date, and a manifest another
+    server or database wrote (the source was repointed and not read again yet)
+    is not a read of this database. Two live sources in one repo show the older
+    read."""
     omissions: dict[str, list[dict[str, str]]] = {}
     for source_name in sorted(config.live_sources):
         source = config.live_sources[source_name]
@@ -287,6 +271,10 @@ def snapshot_omissions(
             continue
         if not snapshot_is_of(manifest, source.server, source.database):
             continue
+        taken = manifest.get("taken_at")
+        day = taken[:10] if isinstance(taken, str) else ""
+        if days is not None and _DAY.fullmatch(day):
+            days[source.repo] = min(day, days.get(source.repo, day))
         unread = manifest.get("unread")
         for item in unread if isinstance(unread, list) else []:
             if not isinstance(item, dict):
@@ -365,10 +353,11 @@ def source_coverage(
     inventory: FileInventory,
     warnings: list[ParseWarning],
     snapshot_unread: dict[str, list[dict[str, str]]],
+    snapshot_days: dict[str, str],
 ) -> dict:
-    """``snapshot_unread`` is the run's one ``snapshot_omissions`` read (never read here)."""
+    """``snapshot_unread`` and ``snapshot_days`` are the run's one ``snapshot_omissions``
+    read: the unread list and the read date of one manifest (never read here)."""
     sources = {}
-    snapshot_days = live_snapshot_days(config)
     for key in sorted(set(config.repos) | {"sql", "powerbi"}):
         entries = [entry for entry in inventory.entries if entry.repo_key == key]
         if key in {"sql", "powerbi"} and key not in config.repos:

@@ -155,10 +155,13 @@ def build_graph(
     # crawled files belong to, and one a snapshot left unfinished (no taken_at)
     # describes a folder part way through a write: both are `crawl_incomplete`,
     # the hard stop just below.
+    # The day of the read that coverage shows comes from that same read of the
+    # manifest, so the date and the unread list are always one snapshot's.
     manifest_unreadable: list[ParseWarning] = []
-    snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled)
+    snapshot_days: dict[str, str] = {}
+    snapshot_unread = snapshot_omissions(config, manifest_unreadable, snapshot_crawled, snapshot_days)
     warnings += manifest_unreadable
-    graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread)
+    graph.coverage = source_coverage(config, inventory, warnings, snapshot_unread, snapshot_days)
     if any(w.category == "crawl_incomplete" for w in warnings):
         # the crawl itself failed: the hard stop it always was
         return graph, warnings

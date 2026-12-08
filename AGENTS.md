@@ -343,6 +343,8 @@ Azure CLI (`az account get-access-token`); it is never printed or logged.
   `coverage.sources.<repo>` in `graph.json` / `manifest.json`, and the index page's
   coverage table says "read from the dev database on YYYY-MM-DD". The day only, so a
   second read on one day leaves the docs byte-identical. No readable manifest: no date.
+  The date and the `unread` list a run reports come from one read of the manifest, so
+  they are always the same snapshot's.
 - **All or nothing:** the whole catalog is read before any file is written; a failed
   read leaves the previous snapshot untouched. Only files named in the previous
   manifest are deleted. A folder holding anything a snapshot did not write is refused.
