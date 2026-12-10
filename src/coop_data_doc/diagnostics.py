@@ -70,7 +70,7 @@ _SEVERITY: dict[str, str] = {
     # "cache_invalid", missing committed answers can't be silently missing here —
     # they're still resolved for this run, just not yet on disk).
     "cache_write_failed": "warning",
-    # the SQL parse cache is DERIVABLE (gitignored) — a corrupt/stale one self-heals on
+    # the SQL parse cache is DERIVABLE (never committed) — a corrupt/stale one self-heals on
     # the next build, so it degrades to a cold parse and is a warning, never a CI failure
     # (unlike the committed .lineage-cache.json's "cache_invalid", which is an error).
     "parse_cache_invalid": "warning",
