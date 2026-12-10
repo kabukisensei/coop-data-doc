@@ -31,34 +31,55 @@ from coop_data_doc.parsers.mcode import extract_source, extract_sources
 from coop_data_doc.parsers.sql_common import collect_source_tables, decode_text, parse_batch
 
 _TABLE_RE = re.compile(r"^table\s+(.+?)\s*$")
-_MEASURE_RE = re.compile(r"^measure\s+('[^']*'|\"[^\"]*\"|\S+)\s*=\s*(.*)$")
+# A quoted TMDL name escapes its own quote by doubling it (`'Bob''s total'`), so a
+# quoted name is any run of non-quote chars or doubled quotes between the outer quotes.
+_QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
+_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|\S+)\s*=\s*(.*)$")
 # A line that is only backticks: TMDL's multi-line expression delimiter
 # (``measure 'X' = ```` … ```` ``). The fence chars are NOT part of the DAX.
 _FENCE_RE = re.compile(r"^`{3,}$")
 # A column header. Group 2 (the `= <DAX>` tail) is present only for a CALCULATED column
 # (`column Name = <expression>`, analogous to a measure); plain columns leave it None.
-_COLUMN_RE = re.compile(r"^column\s+('[^']*'|\"[^\"]*\"|\S+)\s*(?:=\s*(.*))?$")
+_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|\S+)\s*(?:=\s*(.*))?$")
+# A line that opens a measure/column object (`measure …` / `column …`, not the
+# hierarchy level's `column: X` property): one the header patterns above cannot
+# read must warn, never drop the object silently.
+_OBJECT_HEADER_RE = re.compile(r"^(measure|column)\s")
 _DATATYPE_RE = re.compile(r"^dataType\s*:\s*(\S+)")
-_IS_HIDDEN_RE = re.compile(r"^isHidden\s*:\s*(\S+)")
+# `isHidden: true` or the bare boolean shorthand `isHidden` (= true).
+_IS_HIDDEN_RE = re.compile(r"^isHidden(?:\s*:\s*(\S+)|\s*$)")
 _PARTITION_RE = re.compile(r"^partition\s+(.+?)\s*=\s*(\w+)\s*$")
 _SOURCE_RE = re.compile(r"^source\s*=\s*(.*)$")
 _MODE_RE = re.compile(r"^mode\s*:\s*(\w+)")
 _ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$")
 _EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$")
 # a shared-expression block in expressions.tmdl: `expression 'Name' = …`
-_EXPRESSION_RE = re.compile(r"^expression\s+('[^']*'|\"[^\"]*\"|\S+)\s*=\s*(.*)$")
+_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|\S+)\s*=\s*(.*)$")
 _RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)")
 _FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$")
 _TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
 _IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)")
 _CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)")
 _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
+# Child-object lines of a measure/column that are not `name: value` properties
+# (`annotation X = …`, `changedProperty = …`, `extendedProperty X = …`, and the
+# expression-valued `formatStringDefinition = …` / `detailRowsDefinition = …`).
+# No DAX line starts with these words, so each one always ends an expression body.
+_CHILD_OBJECT_RE = re.compile(
+    r"^(?:annotation|changedProperty|extendedProperty|formatStringDefinition|detailRowsDefinition)\b"
+)
+# A boolean property in its bare shorthand form (`isHidden`, `isKey`, `isNullable`,
+# `isAvailableInMdx`, … and `keepUniqueRows`), meaning `<name>: true`.
+_BARE_BOOLEAN_RE = re.compile(r"^(?:is[A-Z]\w*|keepUniqueRows)$")
 
 
 def _unquote(name: str) -> str:
+    """Strip a TMDL name's outer quotes and collapse its escaped (doubled) quotes:
+    ``'Bob''s total'`` -> ``Bob's total``."""
     name = name.strip()
     if len(name) >= 2 and name[0] == name[-1] and name[0] in "'\"":
-        return name[1:-1]
+        quote = name[0]
+        return name[1:-1].replace(quote * 2, quote)
     return name
 
 
@@ -101,12 +122,20 @@ def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tu
             i += 1
         return _dedent(body), i
     dax_parts = [first] if first else []
+    body_indent: int | None = None  # indent of the first continuation line, once seen
     while i < len(lines):
         nxt = lines[i]
         inner = nxt.strip()
-        if inner and (_indent(nxt) <= indent or _PROPERTY_RE.match(inner)):
+        if inner and (_indent(nxt) <= indent or _PROPERTY_RE.match(inner) or _CHILD_OBJECT_RE.match(inner)):
+            break
+        # A bare boolean property (`isHidden`) ends the body when it sits shallower than
+        # the expression's own continuation lines (or there are none yet). One at the
+        # body's depth or deeper is DAX — e.g. a VAR named `isActive` after RETURN.
+        if inner and _BARE_BOOLEAN_RE.match(inner) and (body_indent is None or _indent(nxt) < body_indent):
             break
         if inner:
+            if body_indent is None:
+                body_indent = _indent(nxt)
             dax_parts.append(inner)
         i += 1
     return "\n".join(dax_parts).strip(), i
@@ -417,7 +446,8 @@ def parse_table_file(
 
         hidden_match = _IS_HIDDEN_RE.match(stripped)
         if hidden_match and current_column is not None:
-            if hidden_match.group(1).strip().lower() == "true":
+            # no value is the bare shorthand `isHidden`, which means true
+            if (hidden_match.group(1) or "true").strip().lower() == "true":
                 hidden_cols.add(current_column.name)  # a hidden data column (issue #27)
                 hidden = table_node.metadata.setdefault("hidden_columns", [])
                 if current_column.name not in hidden:
@@ -512,6 +542,20 @@ def parse_table_file(
         # property lines (e.g. `dataType:`) bleed into the PREVIOUS column (issue #8).
         if stripped.startswith("column"):
             current_column = None
+        header_match = _OBJECT_HEADER_RE.match(stripped)
+        if header_match:
+            # a measure/column header no pattern above could read: the object is
+            # missing from the docs, so say so (never silently healthy)
+            warnings.append(
+                ParseWarning(
+                    file=entry.path,
+                    message=(
+                        f"line {i + 1}: {header_match.group(1)} header not recognized, "
+                        f"object skipped: {stripped[:120]}"
+                    ),
+                    category="tmdl_parse",
+                )
+            )
         # any other line (property, hierarchy, level, relationship…) breaks
         # the adjacency between a `///` block and the object it documents
         pending_doc.clear()
