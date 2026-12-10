@@ -291,6 +291,30 @@ def test_write_roundtrip_stable(tmp_path: Path):
     assert b"\r\n" not in first
 
 
+def test_failed_write_keeps_the_previous_cache_file(tmp_path: Path, monkeypatch):
+    # issue #149: the cache is replaced, never truncated in place — a write that
+    # fails (or is interrupted) leaves the previous file whole and loadable
+    from coop_data_doc import atomic
+
+    path = tmp_path / PARSE_CACHE
+    previous = json.dumps({"version": CACHE_VERSION, "cache": {}}).encode("utf-8")
+    path.write_bytes(previous)
+    cache = ParseCache.load(path)
+    assert cache.warnings == []
+
+    def refuse(src, dst):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(atomic.os, "replace", refuse)
+    cache.write()
+    assert path.read_bytes() == previous
+    assert [w.category for w in cache.warnings] == ["parse_cache_invalid"]
+    assert "locked" in cache.warnings[0].message
+    assert sorted(p.name for p in tmp_path.iterdir()) == [PARSE_CACHE]  # no temp file left
+    monkeypatch.undo()
+    assert ParseCache.load(path).warnings == []
+
+
 def test_key_hashes_content_not_mtime():
     same = "CREATE TABLE dbo.x (a INT);\n"
     assert cache_key("tsql", same, "objects", "x.sql") == cache_key("tsql", same, "objects", "x.sql")
