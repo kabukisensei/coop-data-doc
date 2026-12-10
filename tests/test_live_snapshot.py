@@ -2132,3 +2132,33 @@ def test_a_filesystem_without_inode_numbers_still_removes_a_dropped_file(monkeyp
     assert files.unlinked == ["Tables/dbo.widget.sql"]
     assert not (folder / "Tables/dbo.widget.sql").exists()
     assert (folder / "Views/dbo.gadget.sql").exists() and (folder / _STEADY).exists()
+
+
+def test_a_current_file_whose_stat_has_no_inode_is_not_unlinked_under_its_old_spelling(monkeypatch):
+    """Issue #141: on a filesystem that ignores case, a renamed-only-in-case object's
+    old spelling is the current file. If the stat of the new spelling falls back to
+    ``st_ino == 0`` (a transient sharing violation on Windows) while the stat of the
+    old spelling still reports the real inode, the two must not be taken for two
+    files: the current file stays."""
+    monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
+    files = MemoryFiles(case_sensitive=False)
+    folder = MemoryPath(files)
+
+    def snapshot(table: str, view: str) -> live.SnapshotResult:
+        return live.write_snapshot("dev_wh", load_source(), folder, _renamed_only_in_case(table, view), NOW)
+
+    assert snapshot("Widget", "Gadget").removed == 0
+    real_stat = MemoryPath.stat
+
+    def flaky_stat(self):
+        if self.parts[-1:] == ("dbo.widget.sql",):  # the new spelling, exactly
+            self._key()
+            return SimpleNamespace(st_dev=0, st_ino=0)
+        return real_stat(self)
+
+    monkeypatch.setattr(MemoryPath, "stat", flaky_stat)
+    renamed = snapshot("widget", "Gadget")
+    assert renamed.removed == 0 and files.unlinked == []
+    assert (folder / "Tables/dbo.widget.sql").read_text() == (
+        "CREATE TABLE [dbo].[widget] (\n    [id] int NOT NULL\n);\n"
+    )

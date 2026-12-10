@@ -750,6 +750,7 @@ def write_snapshot(
                 atomic_write_text(target, files[relative])
                 written += 1
         current: set[tuple[int, int]] | None = None
+        no_identity: set[str] = set()  # case-folded current names whose stat gave no inode
         removed = 0
         for relative in old_files:
             if relative in files:
@@ -767,13 +768,16 @@ def write_snapshot(
             # An inode number of 0 (a Windows fallback, some virtual filesystems) is
             # no identity: every such file would match every other. Then only the
             # case-folded names are left, and a name that folds to a current one is
-            # kept: the current file is never unlinked.
+            # kept: the current file is never unlinked. That holds as well when only
+            # the current file's stat came back without one (a transient fallback on
+            # Windows) while the old spelling's still has its real inode (#141).
             if current is None:
-                stats = [(folder / path).stat() for path in files]
-                current = {(st.st_dev, st.st_ino) for st in stats if st.st_ino != 0}
+                stats = [(path, (folder / path).stat()) for path in files]
+                current = {(st.st_dev, st.st_ino) for _, st in stats if st.st_ino != 0}
+                no_identity = {path.casefold() for path, st in stats if st.st_ino == 0}
             own = target.stat()
             if own.st_ino != 0:
-                if (own.st_dev, own.st_ino) in current:
+                if (own.st_dev, own.st_ino) in current or relative.casefold() in no_identity:
                     continue
             elif relative.casefold() in {path.casefold() for path in files}:
                 continue
