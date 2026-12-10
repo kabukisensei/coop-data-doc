@@ -399,9 +399,13 @@ def merge_relationships(model_node: Node, new_rels: list[dict]) -> None:
     ``metadata["relationships"]``, deduped by (from, to) column endpoints and
     deterministically sorted. Shared by the TMDL and BIM parsers so both emit
     the identical shape: each record is
-    ``{"from", "to", "active": bool, "bidirectional": bool}`` (``from`` is the
-    many/fact side, ``to`` the one/dimension side). Later records win on
-    conflict, so a re-parse refreshes the flags rather than duplicating edges.
+    ``{"from", "to", "active": bool, "bidirectional": bool,
+    "from_cardinality": str, "to_cardinality": str}``. The cardinalities are
+    ``"many"`` / ``"one"`` (TOM's ``fromCardinality`` / ``toCardinality``,
+    defaulting to many and one as TOM does), so ``from`` is the many/fact side
+    and ``to`` the one/dimension side unless the record says otherwise
+    (one-to-one, many-to-many). Later records win on conflict, so a re-parse
+    refreshes the flags rather than duplicating edges.
     """
     by_key: dict[tuple[str, str], dict] = {}
     for rel in model_node.metadata.get("relationships", []):
@@ -412,5 +416,7 @@ def merge_relationships(model_node: Node, new_rels: list[dict]) -> None:
             "to": rel["to"],
             "active": bool(rel.get("active", True)),
             "bidirectional": bool(rel.get("bidirectional", False)),
+            "from_cardinality": str(rel.get("from_cardinality") or "many").lower(),
+            "to_cardinality": str(rel.get("to_cardinality") or "one").lower(),
         }
     model_node.metadata["relationships"] = [by_key[key] for key in sorted(by_key)]
