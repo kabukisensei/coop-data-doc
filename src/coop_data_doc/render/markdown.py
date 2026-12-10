@@ -294,19 +294,32 @@ def _relationship_grid(graph: LineageGraph, node: Node) -> str:
         lines.append("_No relationships defined in this semantic model._")
         return "\n".join(lines)
 
+    model_key = normalize_identifier(node.name)
+    # this model's table names, to split a "<table>.<column>" end where either
+    # part may itself contain a dot ('Dim.Customer'.CustKey -> dim.customer.custkey)
+    model_tables = {
+        other.name
+        for other in graph.nodes.values()
+        if other.node_type is NodeType.PBI_TABLE and other.schema_name == model_key
+    }
+
+    def table_of(end: str) -> str:
+        """The table part of a relationship end: the longest known table name
+        that prefixes it, else everything before the LAST dot."""
+        known = [t for t in model_tables if end.startswith(t + ".")]
+        return max(known, key=len) if known else end.rpartition(".")[0]
+
     facts: set[str] = set()
     dims: set[str] = set()
     by_cell: dict[tuple[str, str], list[dict]] = {}  # (dimension, fact) -> relationships
     for rel in relationships:
-        fact = rel["from"].partition(".")[0]
-        dim = rel["to"].partition(".")[0]
+        fact = table_of(rel["from"])
+        dim = table_of(rel["to"])
         facts.add(fact)
         dims.add(dim)
         by_cell.setdefault((dim, fact), []).append(rel)
     fact_cols = sorted(facts)
     dim_rows = sorted(dims)
-
-    model_key = normalize_identifier(node.name)
 
     def label(table: str) -> str:
         other = graph.nodes.get(Node.make_id(NodeType.PBI_TABLE, model_key, table))

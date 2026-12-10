@@ -1032,6 +1032,35 @@ def test_relationship_grid_marks_inactive_and_bidirectional(tmp_path: Path):
     assert "3 relationship(s) (2 active)" in page
 
 
+def test_relationship_grid_table_names_with_a_dot(tmp_path: Path):
+    # issue #146: the table is everything before the column, not before the
+    # first dot — 'Dim.Customer' and 'Dim.Product' are two rows, each linked
+    g = LineageGraph()
+    g.add_node(make_node(NodeType.SEMANTIC_MODEL, "", "Sales", display_name="Sales"))
+    for name, disp in [
+        ("fact", "Fact"),
+        ("dim.customer", "Dim.Customer"),
+        ("dim.product", "Dim.Product"),
+    ]:
+        g.add_node(make_node(NodeType.PBI_TABLE, "sales", name, display_name=disp))
+    g.nodes["semantic_model:sales"].metadata["relationships"] = [
+        {"from": "fact.custkey", "to": "dim.customer.custkey"},
+        {"from": "fact.prodkey", "to": "dim.product.prodkey"},
+        # a column whose name has a dot still belongs to its known table
+        {"from": "fact.ship.date", "to": "dim.customer.custkey", "active": False},
+    ]
+    render_markdown(g, tmp_path, "Test")
+    page = page_path(tmp_path, "semantic_model:sales").read_text(encoding="utf-8")
+    assert "1 fact(s) × 2 dimension(s), 3 relationship(s)" in page
+    facts, rows = _parse_grid(page)
+    assert [f.split("]")[0] + "]" for f in facts] == ["[Fact]"]
+    assert [k.split("]")[0] + "]" for k in rows] == ["[Dim.Customer]", "[Dim.Product]"]
+    for key in rows:
+        assert "](" in key  # each dimension row links to its table page
+    customer = next(v for k, v in rows.items() if "Dim.Customer" in k)
+    assert "🟢" in customer[facts[0]] and "⚪" in customer[facts[0]]
+
+
 def test_relationship_grid_escapes_brackets_in_table_name(tmp_path: Path):
     # a ']' in a table display name must be escaped so the [text](url) link
     # isn't closed early and the raw URL leaked as visible text
