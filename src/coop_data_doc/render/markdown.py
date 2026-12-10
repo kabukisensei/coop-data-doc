@@ -58,6 +58,20 @@ _OBJECT_KIND_LABELS = {
 _REL_ACTIVE = "🟢"  # active relationship
 _REL_INACTIVE = "⚪"  # inactive (e.g. role-playing) relationship
 _REL_BIDI = "⇅"  # appended when the relationship cross-filters both ways
+# Cardinality marks, appended when a relationship is not many-to-one (the
+# star-schema default the grid's fact/dimension split assumes).
+_REL_CARDINALITY_MARK = {"one": "1", "many": "M"}
+_REL_CARDINALITY_NAME = {
+    ("one", "one"): "one-to-one",
+    ("many", "many"): "many-to-many",
+    ("one", "many"): "one-to-many",
+}
+
+
+def _rel_cardinality(rel: dict) -> tuple[str, str]:
+    """A relationship's (from, to) cardinality; TOM's default is many-to-one."""
+    return (rel.get("from_cardinality") or "many", rel.get("to_cardinality") or "one")
+
 
 # Display titles per node type. report_page / visual never reach the renderer
 # (collapse_visuals folds them into the report before rendering) but are kept
@@ -331,27 +345,38 @@ def _relationship_grid(graph: LineageGraph, node: Node) -> str:
         marks = []
         for rel in by_cell.get((dim, fact), ()):
             active = rel.get("active", True)
+            cardinality = _rel_cardinality(rel)
             glyph = (_REL_ACTIVE if active else _REL_INACTIVE) + (
                 _REL_BIDI if rel.get("bidirectional") else ""
             )
+            if cardinality != ("many", "one"):
+                glyph += " " + ":".join(_REL_CARDINALITY_MARK.get(end, end) for end in cardinality)
             flags = [
                 f for f, on in (("inactive", not active), ("bidirectional", rel.get("bidirectional"))) if on
             ]
+            if cardinality != ("many", "one"):
+                flags.append(_REL_CARDINALITY_NAME.get(cardinality, "{}-to-{}".format(*cardinality)))
             tip = f"{rel['from']} → {rel['to']}" + (f" ({', '.join(flags)})" if flags else "")
             marks.append(f'<span title="{_attr(tip)}">{glyph}</span>')
         return " ".join(marks)
 
     active_count = sum(1 for rel in relationships if rel.get("active", True))
+    off_star = sum(1 for rel in relationships if _rel_cardinality(rel) != ("many", "one"))
+    split = "Columns are facts (the *many* side), rows are dimensions (the *one* side)"
+    if off_star:
+        # a one-to-one or many-to-many relationship has no single many / one side
+        split += (
+            f", except {off_star} relationship(s) that are not many-to-one, marked with their cardinality"
+        )
     lines.append(
         f"{len(fact_cols)} fact(s) × {len(dim_rows)} dimension(s), {len(relationships)} "
-        f"relationship(s) ({active_count} active). Columns are facts (the *many* side), "
-        "rows are dimensions (the *one* side)."
+        f"relationship(s) ({active_count} active). {split}."
     )
     lines.append("")
-    lines.append(
-        f"_Legend: {_REL_ACTIVE} active · {_REL_INACTIVE} inactive · {_REL_BIDI} bidirectional "
-        "cross-filter. Hover a marker for the joined columns._"
-    )
+    legend = f"{_REL_ACTIVE} active · {_REL_INACTIVE} inactive · {_REL_BIDI} bidirectional cross-filter"
+    if off_star:
+        legend += " · 1:1 one-to-one · M:M many-to-many"
+    lines.append(f"_Legend: {legend}. Hover a marker for the joined columns._")
     lines.append("")
     # wrap the matrix so the site can give it real gridlines (md_in_html keeps
     # the inner Markdown table — links and marker <span>s — fully processed)

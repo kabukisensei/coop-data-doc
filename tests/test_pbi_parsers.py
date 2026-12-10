@@ -313,12 +313,16 @@ def test_tmdl_model_structure():
             "to": "dim_customer.customer_id",
             "active": True,
             "bidirectional": False,
+            "from_cardinality": "many",
+            "to_cardinality": "one",
         },
         {
             "from": "fact_sales.order_id",
             "to": "orders_native.order_id",
             "active": False,
             "bidirectional": False,
+            "from_cardinality": "many",
+            "to_cardinality": "one",
         },
     ]
 
@@ -340,9 +344,43 @@ def test_tmdl_relationships_without_model_file(tmp_path):
     parse_tmdl(inventory.by_kind(FileKind.TMDL), g)
     model = g.nodes["semantic_model:solo"]
     assert model.metadata["relationships"] == [
-        {"from": "fact.k", "to": "dim.k", "active": True, "bidirectional": False}
+        {
+            "from": "fact.k",
+            "to": "dim.k",
+            "active": True,
+            "bidirectional": False,
+            "from_cardinality": "many",
+            "to_cardinality": "one",
+        }
     ]
     assert model.source_file.endswith("relationships.tmdl")
+
+
+def test_tmdl_relationship_cardinality(tmp_path):
+    # issue #147: fromCardinality/toCardinality are kept (TOM defaults many/one)
+    defn = tmp_path / "Card.SemanticModel" / "definition"
+    (defn / "tables").mkdir(parents=True)
+    (defn / "relationships.tmdl").write_text(
+        "relationship r1\n\tfromColumn: fact.k\n\ttoColumn: dim.k\n\n"
+        "relationship r2\n\tfromCardinality: many\n\ttoCardinality: many\n"
+        "\tcrossFilteringBehavior: bothDirections\n\tfromColumn: fact.b\n\ttoColumn: bridge.b\n\n"
+        "relationship r3\n\tfromCardinality: one\n\tfromColumn: fact.x\n\ttoColumn: ext.x\n",
+        encoding="utf-8",
+    )
+    (defn / "tables" / "fact.tmdl").write_text("table fact\n\tcolumn k\n", encoding="utf-8")
+    config = Config(repos={"pbi": RepoConfig(path=str(tmp_path), include=["**/*.tmdl"])})
+    inventory, _ = crawl(config)
+    g = LineageGraph()
+    parse_tmdl(inventory.by_kind(FileKind.TMDL), g)
+    cards = {
+        rel["to"]: (rel["from_cardinality"], rel["to_cardinality"], rel["bidirectional"])
+        for rel in g.nodes["semantic_model:card"].metadata["relationships"]
+    }
+    assert cards == {
+        "dim.k": ("many", "one", False),
+        "bridge.b": ("many", "many", True),
+        "ext.x": ("one", "one", False),
+    }
 
 
 def test_tmdl_calculated_column_kept_and_does_not_corrupt_previous(tmp_path):

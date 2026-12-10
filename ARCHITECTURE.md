@@ -138,7 +138,8 @@ deterministic:
 
 - **Relationship Grid** (semantic models) — a fact × dimension matrix
   from the model's parsed relationships (TMDL `relationships.tmdl` or the older
-  inline `model.tmdl`, and `.bim`), marking active/inactive/bidirectional edges.
+  inline `model.tmdl`, and `.bim`), marking active/inactive/bidirectional edges and
+  any that are one-to-one or many-to-many.
 - **Upstream lineage** (measures + the gold tables/views that feed a model) — a
   "trace back to source" view as a clickable indented text tree, so a
   functional user can walk a report number back to the SQL behind it.

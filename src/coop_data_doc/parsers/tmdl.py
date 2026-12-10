@@ -52,6 +52,8 @@ _FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$")
 _TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
 _IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)")
 _CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)")
+_FROM_CARDINALITY_RE = re.compile(r"^fromCardinality\s*:\s*(\w+)")
+_TO_CARDINALITY_RE = re.compile(r"^toCardinality\s*:\s*(\w+)")
 _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
 
 
@@ -529,9 +531,11 @@ def parse_model_file(text: str, model_node: Node) -> None:
     populates either way.
 
     Each relationship records its column endpoints plus whether it is active
-    (default ``true``) and whether it cross-filters in both directions, so the
-    docs can show the model's real shape — inactive (role-playing) and
-    bidirectional edges, not just that an edge exists.
+    (default ``true``), whether it cross-filters in both directions, and its
+    end cardinalities (``fromCardinality`` / ``toCardinality``, default many /
+    one), so the docs can show the model's real shape — inactive
+    (role-playing), bidirectional, one-to-one and many-to-many edges, not just
+    that an edge exists.
     """
     relationships: list[dict] = []
     current: dict | None = None
@@ -558,6 +562,13 @@ def parse_model_file(text: str, model_node: Node) -> None:
         cross_match = _CROSS_FILTER_RE.match(stripped)
         if cross_match:
             current["bidirectional"] = cross_match.group(1).strip().lower() == "bothdirections"
+        # many / one; TOM's defaults (from many, to one) apply when omitted
+        from_card_match = _FROM_CARDINALITY_RE.match(stripped)
+        if from_card_match:
+            current["from_cardinality"] = from_card_match.group(1).lower()
+        to_card_match = _TO_CARDINALITY_RE.match(stripped)
+        if to_card_match:
+            current["to_cardinality"] = to_card_match.group(1).lower()
     complete = [r for r in relationships if "from" in r and "to" in r]
     if complete:
         merge_relationships(model_node, complete)

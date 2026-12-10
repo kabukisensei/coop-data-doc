@@ -289,6 +289,9 @@ def parse_bim(
                 # ("oneDirection" / "bothDirections" / "automatic").
                 "active": r.get("isActive", True) is not False,
                 "bidirectional": str(r.get("crossFilteringBehavior", "")).lower() == "bothdirections",
+                # omitted when TOM's default (from many, to one)
+                "from_cardinality": str(r.get("fromCardinality") or "many"),
+                "to_cardinality": str(r.get("toCardinality") or "one"),
             }
             for r in _dict_entries(model.get("relationships"), "model.relationships", entry.path, warnings)
             if r.get("fromTable") and r.get("toTable")
