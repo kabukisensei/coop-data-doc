@@ -1402,3 +1402,18 @@ def test_a_retired_reviews_list_is_a_warning_and_a_stale_findings_page_goes(tmp_
     diagnostics = json.loads((tmp_path / "data-docs" / "diagnostics.json").read_text(encoding="utf-8"))
     assert "reviews_retired" in json.dumps(diagnostics)
     assert run(["build", "--non-interactive", "--reviews", "x.json"], tmp_path).exit_code == 2
+
+
+def test_first_run_tour_says_to_ignore_the_parse_cache(tmp_path: Path, capsys):
+    # issue #65: nothing ignores the parse cache in the user's repo, so the tour
+    # that lists what to commit also says to keep the cache out of git
+    from coop_data_doc.cli import DEFAULT_CONFIG, _first_run_tour
+    from coop_data_doc.config import Config
+
+    config = Config.load(setup_workspace(tmp_path))
+    _first_run_tour(config, DEFAULT_CONFIG)
+    assert "Never commit:" not in capsys.readouterr().out  # no cache yet, no line
+    (tmp_path / ".coop-data-doc-parse-cache.json").write_text("{}\n", encoding="utf-8")
+    _first_run_tour(config, DEFAULT_CONFIG)
+    out = capsys.readouterr().out
+    assert "Never commit:         .coop-data-doc-parse-cache.json (add it to your .gitignore)" in out

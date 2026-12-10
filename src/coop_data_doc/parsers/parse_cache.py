@@ -38,7 +38,8 @@ Storage
 -------
 A single JSON file (``.coop-data-doc-parse-cache.json``) sibling of
 ``.lineage-cache.json``. It is *derivable* (a cold rebuild reproduces it), so it
-is gitignored and never a source of truth. Load is tolerant — missing, corrupt,
+should never be committed (the docs tell users to gitignore it; the tool does
+not edit their ``.gitignore``) and is never a source of truth. Load is tolerant — missing, corrupt,
 or version-mismatched files degrade to an empty cache (a cold run) plus a
 warning, never a crash — mirroring ``linker/cache.py``.
 

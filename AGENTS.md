@@ -24,8 +24,10 @@ coop-data-doc check --lenient
 
 > **PATH-independent invocation.** Every command also runs as
 > `python -m coop_data_doc <command>` (e.g. `python -m coop_data_doc build
-> --non-interactive`). Use this when the `coop-data-doc` console script isn't on
-> `PATH` — same entry point, no install-location dependency.
+> --non-interactive`) with a Python the package is installed into (a dev venv or a
+> plain `pip install`) — same entry point. A pipx install lives in its own
+> environment, so there run the launcher by its full path instead
+> (`python -m pipx environment --value PIPX_BIN_DIR` prints its folder).
 
 > **Python for dev installs: 3.10–3.13 only — never 3.14.** 3.14 breaks the
 > editable-install `.pth` / console-script imports, so both `coop-data-doc`
@@ -273,7 +275,9 @@ Mapping answers from interactive runs. **Commit this file.** It makes subsequent
 
 Incremental per-file SQL parse cache (content-hashed): unchanged SQL files are replayed
 instead of re-parsed on the next build. **Do NOT commit this file** — it is *derivable*
-(a cold rebuild reproduces it) and already gitignored. It is transparent (a warm build is
+(a cold rebuild reproduces it). The tool does not ignore it for you: add
+`.coop-data-doc-parse-cache.json` to the docs repo's `.gitignore` (this source repo's own
+`.gitignore` already lists it). It is transparent (a warm build is
 byte-identical to a cold one) and self-healing (a corrupt/stale cache degrades to a cold
 parse with a `parse_cache_invalid` warning, which is a warning, never a CI failure). A
 full scan rewrites it with only the keys that scan hit or stored, so an edit or a tool

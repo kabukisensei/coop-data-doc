@@ -191,7 +191,8 @@ def build_graph(
     sql_read_cache: dict[str, str] = {}
     # Per-file parse cache: skip re-parsing an unchanged SQL file (content-hash keyed).
     # Load is tolerant (corrupt/version-mismatch -> cold run + warning); the cache is
-    # derivable so it is gitignored. A warm build is byte-identical to a cold one.
+    # derivable, so users should gitignore it (the tool does not edit their .gitignore).
+    # A warm build is byte-identical to a cold one.
     parse_cache = ParseCache.load(config.base_dir / ".coop-data-doc-parse-cache.json")
     # Only a crawl of every configured repo may drop keys. The flag is on the
     # cache object so a deferred write (scan/build/check, after validation)
@@ -884,6 +885,9 @@ def _first_run_tour(config: Config, path: str) -> None:
     click.echo("\n✓ Docs built.")
     click.echo(f"\n  Open the portal:      {portal}")
     click.echo(f"  Commit these files:   {'  '.join(to_commit)}")
+    if (config.base_dir / ".coop-data-doc-parse-cache.json").is_file():
+        # derivable; nothing ignores it in the user's repo unless they add it
+        click.echo("  Never commit:         .coop-data-doc-parse-cache.json (add it to your .gitignore)")
     click.echo(f"  Gate CI with:         coop-data-doc check{suffix}")
     click.echo(f"  Rebuild any time:     coop-data-doc build{suffix}")
 
