@@ -103,7 +103,8 @@ def parse_bim(
             )
             model = {}
         model_name = data.get("name")
-        if not isinstance(model_name, str) or not model_name:
+        name_from_json = isinstance(model_name, str) and bool(model_name)
+        if not name_from_json:
             model_name = PurePosixPath(entry.path).stem
         model_key = normalize_identifier(model_name)
         root, _ = model_root(entry.path)
@@ -116,11 +117,25 @@ def parse_bim(
         model_id = Node.make_id(NodeType.SEMANTIC_MODEL, "", model_name)
         existing = graph.nodes.get(model_id)
         if existing is not None and existing.metadata.get("source_identity") != identity:
+            other_scope = existing.metadata.get("source_identity") or []
+            other = existing.source_file or (
+                str(other_scope[1]) if len(other_scope) > 1 else "another source"
+            )
+            if other_scope and other_scope[0] != entry.repo_key:
+                other = f"{other_scope[0]}:{other}"
+            name_origin = (
+                f'the "name" in {entry.path}' if name_from_json else f"the file name of {entry.path}"
+            )
             warnings.append(
                 ParseWarning(
                     file=entry.path,
                     category="identity_collision",
-                    message=f"semantic model '{model_name}' conflicts with another source scope; not merged",
+                    message=(
+                        f"semantic model '{model_name}' ({name_origin}) is also the name of the model "
+                        f"in {other}; not merged. Give each model its own name: a .bim file's model "
+                        'name is its top-level "name", or its file name when that is empty '
+                        "(the folder name is not used)"
+                    ),
                 )
             )
             continue

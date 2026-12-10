@@ -110,6 +110,46 @@ def test_report_path_binding_does_not_link_same_basename_elsewhere(tmp_path):
     assert any(w.category == "pbir_external_model" for w in warnings)
 
 
+def test_bim_default_name_collision_names_both_files(tmp_path):
+    # issue #148: two .bim files that keep the default name "SemanticModel" are
+    # still not merged, but the diagnostic says which name collided, in which two
+    # files, and where a .bim's model name comes from
+    from coop_data_doc.parsers.bim import parse_bim
+
+    graph = LineageGraph()
+    entries = [
+        entry(
+            tmp_path,
+            f"{folder}/model.bim",
+            json.dumps({"name": "SemanticModel", "model": {"tables": [{"name": folder}]}}),
+            FileKind.BIM,
+        )
+        for folder in ("A", "B")
+    ]
+    warnings = parse_bim(entries, graph)
+    collisions = [w for w in warnings if w.category == "identity_collision"]
+    assert len(collisions) == 1
+    assert collisions[0].file == "B/model.bim"
+    message = collisions[0].message
+    assert "'SemanticModel'" in message
+    assert "B/model.bim" in message and "A/model.bim" in message
+    assert 'top-level "name"' in message
+
+
+def test_identity_collision_rejection_line_says_what_collided():
+    # issue #148: `scan rejected:` printed only the file; it now carries the message
+    from coop_data_doc.cli import _error_failures, _publication_blockers
+    from coop_data_doc.config import ParseWarning
+
+    collision = ParseWarning(
+        file="B/model.bim", message="semantic model 'X' is also in A", category="identity_collision"
+    )
+    unreadable = ParseWarning(file="c.sql", message="locked", category="file_unreadable")
+    expected = "identity_collision: B/model.bim: semantic model 'X' is also in A"
+    assert _publication_blockers([collision, unreadable]) == [expected, "file_unreadable: c.sql"]
+    assert _error_failures([collision]) == [expected]
+
+
 def test_standalone_bim_same_name_is_not_merged(tmp_path):
     from coop_data_doc.parsers.bim import parse_bim
 

@@ -374,11 +374,19 @@ def run_pipeline(
     return graph, result, warnings
 
 
+def _failure_line(w: ParseWarning) -> str:
+    """One failure line. An identity collision also carries its message, which
+    names what collided and how to resolve it; the file alone does not say."""
+    if w.category == "identity_collision" and w.message:
+        return f"{w.category}: {w.file}: {w.message}"
+    return f"{w.category}: {w.file}"
+
+
 def _error_failures(warnings: list[ParseWarning]) -> list[str]:
     """Failure lines for error-SEVERITY diagnostics (corrupt/undecodable files, truncated
     procs, parse failures) — these mean whole objects are silently missing from the docs, so
     they fail even `check --lenient` (a corrupt file is never "known and accepted")."""
-    return [f"{w.category}: {w.file}" for w in warnings if severity_of(w.category) == "error"]
+    return [_failure_line(w) for w in warnings if severity_of(w.category) == "error"]
 
 
 def _publication_blockers(warnings: list[ParseWarning]) -> list[str]:
@@ -390,7 +398,7 @@ def _publication_blockers(warnings: list[ParseWarning]) -> list[str]:
     (``snapshot_object_unread``): the previous docs stay until it is read again
     or left out of what is documented."""
     blockers = OMISSION_CATEGORIES | {"identity_collision"}
-    return [f"{w.category}: {w.file}" for w in warnings if w.category in blockers]
+    return [_failure_line(w) for w in warnings if w.category in blockers]
 
 
 def _strict_failures(result: ResolutionResult, warnings: list[ParseWarning]) -> list[str]:

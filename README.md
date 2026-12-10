@@ -783,6 +783,9 @@ Lineage identity and mapping safeguards: duplicate semantic-model names in disti
 source scopes raise `identity_collision` and stop generation publication. Each `.pbix`
 archive is its own source scope (repository and path): two archives with the same file
 name, or an archive beside a TMDL or `.bim` model of that name, collide rather than merge.
+A `.bim` file's model name is its top-level `name` (its file name when that is empty),
+not its folder, so two `.bim` files that keep a tool's default name such as `SemanticModel`
+collide; the `scan rejected:` line names both files. Give each model its own `name`.
 An M expression's sources are the steps its final `in` expression depends on; an unused
 navigation, native query or `AnalysisServices.Database` step adds no source. Existing
 IDs, authored intent and committed mappings remain untouched pending an explicit
