@@ -385,6 +385,149 @@ def test_tmdl_calculated_column_kept_and_does_not_corrupt_previous(tmp_path):
     assert "CALCULATED" not in cols["amount"].constraints  # a plain column is not tagged
 
 
+def _parse_one_tmdl_table(tmp_path, model: str, text: str):
+    defn = tmp_path / f"{model}.SemanticModel" / "definition"
+    (defn / "tables").mkdir(parents=True)
+    (defn / "tables" / "t.tmdl").write_text(text, encoding="utf-8")
+    config = Config(repos={"pbi": RepoConfig(path=str(tmp_path), include=["**/*.tmdl"])})
+    inventory, _ = crawl(config)
+    g = LineageGraph()
+    warnings = parse_tmdl(inventory.by_kind(FileKind.TMDL), g)
+    return g, warnings
+
+
+def test_tmdl_bare_property_ends_the_expression_and_marks_hidden(tmp_path):
+    # issue #144: `isHidden` with no value (= true) and `annotation …` lines are
+    # properties, not more DAX; the bare form still marks the column hidden
+    g, _ = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tcolumn CustKey\n"
+        "\t\tdataType: int64\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tcolumn Shown\n"
+        "\t\tdataType: int64\n"
+        "\t\tisHidden: false\n"
+        "\n"
+        "\tmeasure 'Total A' = SUM(Fact[A])\n"
+        "\t\tisHidden\n"
+        "\t\tformatString: 0\n"
+        "\n"
+        "\tmeasure 'Total B' = SUM(Fact[A])\n"
+        '\t\tannotation PBI_FormatHint = {"isGeneralNumber":true}\n'
+        "\n"
+        "\tmeasure 'Total C' =\n"
+        "\t\t\tVAR isActive = SUM(Fact[A]) > 0\n"
+        "\t\t\tRETURN\n"
+        "\t\t\t\tisActive\n"
+        "\t\tisHidden\n"
+        "\t\tchangedProperty = IsHidden\n"
+        "\n"
+        "\tcolumn Calc = [A] * 2\n"
+        "\t\tisHidden\n"
+        "\t\tdataType: double\n",
+    )
+    assert g.nodes["measure:sales.total a"].metadata["dax"] == "SUM(Fact[A])"
+    assert g.nodes["measure:sales.total b"].metadata["dax"] == "SUM(Fact[A])"
+    # a bare identifier at the body's own depth is DAX, not a property
+    assert (
+        g.nodes["measure:sales.total c"].metadata["dax"]
+        == "VAR isActive = SUM(Fact[A]) > 0\nRETURN\nisActive"
+    )
+    table = g.nodes["pbi_table:sales.fact"]
+    assert table.metadata["calculated_columns"]["calc"] == "[A] * 2"
+    assert table.metadata["hidden_columns"] == ["calc", "custkey"]
+    assert {c.name: c.data_type for c in table.columns}["calc"] == "double"
+
+
+def test_tmdl_expression_body_ends_only_on_real_tmdl_lines(tmp_path):
+    # issue #144 follow-up: a `kpi` child object ends the body like a bare boolean;
+    # a DAX line that only starts with a TMDL keyword (`annotation[V]`) stays DAX; a
+    # VAR returned shallower than the expression's first line is still DAX
+    g, _ = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure 'With KPI' = SUM(Fact[A])\n"
+        "\t\tkpi\n"
+        "\t\t\ttargetExpression = 100\n"
+        "\t\t\tstatusExpression =\n"
+        "\t\t\t\t\tVAR x = 1\n"
+        "\t\t\t\t\tRETURN x\n"
+        "\n"
+        "\tmeasure 'Annotation table' =\n"
+        "\t\t\tSUMX(\n"
+        "\t\t\t\tannotation,\n"
+        "\t\t\t\tannotation[V])\n"
+        "\t\tlineageTag: x\n"
+        "\n"
+        "\tmeasure 'Shallow return' =\n"
+        "\t\t\t\tVAR isOk = 1\n"
+        "\t\t\tRETURN\n"
+        "\t\t\tisOk\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tcolumn Calc = [A] * 2\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\trelationship: r1\n",
+    )
+    assert g.nodes["measure:sales.with kpi"].metadata["dax"] == "SUM(Fact[A])"
+    assert g.nodes["measure:sales.annotation table"].metadata["dax"] == "SUMX(\nannotation,\nannotation[V])"
+    assert g.nodes["measure:sales.shallow return"].metadata["dax"] == "VAR isOk = 1\nRETURN\nisOk"
+    table = g.nodes["pbi_table:sales.fact"]
+    assert table.metadata["calculated_columns"]["calc"] == "[A] * 2"
+
+
+def test_tmdl_escaped_quotes_in_names(tmp_path):
+    # issue #145: TMDL escapes a quote inside a quoted name by doubling it
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table 'Bob''s'\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\tmeasure 'Bob''s total' = SUM('Bob''s'[A])\n"
+        "\t\tformatString: 0\n"
+        "\n"
+        "\tcolumn 'Order ''Date'''\n"
+        "\t\tdataType: dateTime\n"
+        "\tcolumn Next\n"
+        "\t\tdataType: string\n",
+    )
+    assert not warnings
+    table = next(n for n in g.nodes.values() if n.id.startswith("pbi_table:"))
+    assert table.display_name == "Bob's"
+    measure = next(n for n in g.nodes.values() if n.id.startswith("measure:"))
+    assert measure.display_name == "Bob's total"
+    assert measure.metadata["dax"] == "SUM('Bob''s'[A])"
+    assert {c.name: c.data_type for c in table.columns} == {
+        "a": "int64",
+        "order date": "dateTime",
+        "next": "string",
+    }
+
+
+def test_tmdl_unreadable_object_header_warns(tmp_path):
+    # issue #145: a measure/column header no pattern reads is reported, never dropped
+    # silently; a hierarchy level's `column: X` property is not a header
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure 'Unterminated name = SUM(Fact[A])\n"
+        "\thierarchy H\n"
+        "\t\tlevel Year\n"
+        "\t\t\tcolumn: Year\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"]
+    assert "line 2" in warnings[0].message and "measure" in warnings[0].message
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]
