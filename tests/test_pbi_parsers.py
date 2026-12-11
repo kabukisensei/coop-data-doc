@@ -442,6 +442,45 @@ def test_tmdl_bare_property_ends_the_expression_and_marks_hidden(tmp_path):
     assert {c.name: c.data_type for c in table.columns}["calc"] == "double"
 
 
+def test_tmdl_expression_body_ends_only_on_real_tmdl_lines(tmp_path):
+    # issue #144 follow-up: a `kpi` child object ends the body like a bare boolean;
+    # a DAX line that only starts with a TMDL keyword (`annotation[V]`) stays DAX; a
+    # VAR returned shallower than the expression's first line is still DAX
+    g, _ = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure 'With KPI' = SUM(Fact[A])\n"
+        "\t\tkpi\n"
+        "\t\t\ttargetExpression = 100\n"
+        "\t\t\tstatusExpression =\n"
+        "\t\t\t\t\tVAR x = 1\n"
+        "\t\t\t\t\tRETURN x\n"
+        "\n"
+        "\tmeasure 'Annotation table' =\n"
+        "\t\t\tSUMX(\n"
+        "\t\t\t\tannotation,\n"
+        "\t\t\t\tannotation[V])\n"
+        "\t\tlineageTag: x\n"
+        "\n"
+        "\tmeasure 'Shallow return' =\n"
+        "\t\t\t\tVAR isOk = 1\n"
+        "\t\t\tRETURN\n"
+        "\t\t\tisOk\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tcolumn Calc = [A] * 2\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\trelationship: r1\n",
+    )
+    assert g.nodes["measure:sales.with kpi"].metadata["dax"] == "SUM(Fact[A])"
+    assert g.nodes["measure:sales.annotation table"].metadata["dax"] == "SUMX(\nannotation,\nannotation[V])"
+    assert g.nodes["measure:sales.shallow return"].metadata["dax"] == "VAR isOk = 1\nRETURN\nisOk"
+    table = g.nodes["pbi_table:sales.fact"]
+    assert table.metadata["calculated_columns"]["calc"] == "[A] * 2"
+
+
 def test_tmdl_escaped_quotes_in_names(tmp_path):
     # issue #145: TMDL escapes a quote inside a quoted name by doubling it
     g, warnings = _parse_one_tmdl_table(

@@ -61,16 +61,23 @@ _TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
 _IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)")
 _CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)")
 _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
-# Child-object lines of a measure/column that are not `name: value` properties
-# (`annotation X = …`, `changedProperty = …`, `extendedProperty X = …`, and the
-# expression-valued `formatStringDefinition = …` / `detailRowsDefinition = …`).
-# No DAX line starts with these words, so each one always ends an expression body.
+# Child-object lines of a measure/column that are not `name: value` properties, in
+# their full TMDL form: `annotation X = …`, `extendedProperty X = …`,
+# `changedProperty = …`, and the expression-valued `formatStringDefinition = …` /
+# `detailRowsDefinition = …`. No DAX line has that shape (a bare word, a name, then
+# `=`), so each one always ends an expression body. The full form is required so a
+# DAX line that merely starts with the word (`annotation[V]`, a table reference)
+# stays DAX.
 _CHILD_OBJECT_RE = re.compile(
-    r"^(?:annotation|changedProperty|extendedProperty|formatStringDefinition|detailRowsDefinition)\b"
+    rf"^(?:(?:annotation|extendedProperty)\s+(?:{_QUOTED_NAME}|[\w-]+)\s*="
+    r"|(?:changedProperty|formatStringDefinition|detailRowsDefinition)\s*=)"
 )
-# A boolean property in its bare shorthand form (`isHidden`, `isKey`, `isNullable`,
-# `isAvailableInMdx`, … and `keepUniqueRows`), meaning `<name>: true`.
-_BARE_BOOLEAN_RE = re.compile(r"^(?:is[A-Z]\w*|keepUniqueRows)$")
+# A line that is a lone word at property depth: a boolean property in its bare
+# shorthand form (`isHidden`, `isKey`, `isNullable`, `isAvailableInMdx`, … and
+# `keepUniqueRows`), meaning `<name>: true`, or a nameless/named child object header
+# (`kpi`, `variation X`). A DAX variable could be named the same, so these end the
+# body only by indentation (see _consume_expression).
+_BARE_BOOLEAN_RE = re.compile(rf"^(?:is[A-Z]\w*|keepUniqueRows|kpi|variation\s+(?:{_QUOTED_NAME}|[\w-]+))$")
 
 
 def _unquote(name: str) -> str:
@@ -122,20 +129,20 @@ def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tu
             i += 1
         return _dedent(body), i
     dax_parts = [first] if first else []
-    body_indent: int | None = None  # indent of the first continuation line, once seen
+    body_indent: int | None = None  # shallowest continuation line seen so far
     while i < len(lines):
         nxt = lines[i]
         inner = nxt.strip()
         if inner and (_indent(nxt) <= indent or _PROPERTY_RE.match(inner) or _CHILD_OBJECT_RE.match(inner)):
             break
-        # A bare boolean property (`isHidden`) ends the body when it sits shallower than
-        # the expression's own continuation lines (or there are none yet). One at the
-        # body's depth or deeper is DAX — e.g. a VAR named `isActive` after RETURN.
+        # A bare boolean property (`isHidden`) or `kpi` ends the body when it sits
+        # shallower than every continuation line of the expression (or there are none
+        # yet). One at the body's depth or deeper is DAX — e.g. a VAR named `isActive`
+        # after RETURN, even when the expression's first line is indented deeper.
         if inner and _BARE_BOOLEAN_RE.match(inner) and (body_indent is None or _indent(nxt) < body_indent):
             break
         if inner:
-            if body_indent is None:
-                body_indent = _indent(nxt)
+            body_indent = _indent(nxt) if body_indent is None else min(body_indent, _indent(nxt))
             dax_parts.append(inner)
         i += 1
     return "\n".join(dax_parts).strip(), i
