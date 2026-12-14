@@ -528,6 +528,88 @@ def test_tmdl_unreadable_object_header_warns(tmp_path):
     assert not any(n.id.startswith("measure:") for n in g.nodes.values())
 
 
+def test_tmdl_sibling_block_property_does_not_reach_the_previous_column(tmp_path):
+    # a hierarchy's bare `isHidden` belongs to the hierarchy: the column above it stays
+    # visible, so the table is not a measure-only table
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn A\n"
+        "\t\tdataType: string\n"
+        "\t\tsourceColumn: A\n"
+        "\n"
+        "\thierarchy H\n"
+        "\t\tisHidden\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\t\tlevel L\n"
+        "\t\t\tcolumn: A\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert "hidden_columns" not in table.metadata
+    assert "measure_table" not in table.metadata
+    assert {c.name: c.data_type for c in table.columns} == {"a": "string"}
+
+
+def test_tmdl_hidden_column_stays_hidden_and_still_makes_a_measure_table(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn A\n"
+        "\t\tdataType: string\n"
+        "\t\tisHidden\n"
+        "\t\tsourceColumn: A\n"
+        "\n"
+        "\thierarchy H\n"
+        "\t\tlevel L\n"
+        "\t\t\tcolumn: A\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert table.metadata["hidden_columns"] == ["a"]
+    assert table.metadata["measure_table"] is True
+
+
+def test_tmdl_variation_block_property_does_not_reach_its_column(tmp_path):
+    # a `variation` child block's own lines are not the column's properties; a column
+    # property written after the block still is
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn Date\n"
+        "\t\tdataType: dateTime\n"
+        "\t\tsourceColumn: Date\n"
+        "\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\tisHidden\n"
+        "\t\t\tdataType: string\n"
+        "\t\t\trelationship: r1\n"
+        "\n"
+        "\tcolumn Later\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\tisHidden\n"
+        "\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert "hidden_columns" not in table.metadata
+    assert "measure_table" not in table.metadata
+    assert {c.name: c.data_type for c in table.columns} == {"date": "dateTime", "later": "int64"}
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]

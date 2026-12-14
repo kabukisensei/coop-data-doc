@@ -298,6 +298,9 @@ def parse_table_file(
     lines = text.splitlines()
     table_node: Node | None = None
     current_column: Column | None = None
+    column_indent = 0  # indent of current_column's header line
+    # indent of current_column's own property lines (its shallowest deeper line so far)
+    column_prop_indent: int | None = None
     pending_doc: list[str] = []  # accumulates `///` doc-comment lines
     measure_count = 0  # measures under the current table (issue #27)
     hidden_cols: set[str] = set()  # names of hidden columns under the current table
@@ -388,6 +391,20 @@ def parse_table_file(
             i += 1
             continue
 
+        if current_column is not None:
+            if indent <= column_indent:
+                # a sibling block (hierarchy, partition, measure, another column) or a
+                # shallower line: the column's block is over, so nothing below is its
+                # property
+                current_column = None
+            elif column_prop_indent is None or indent < column_prop_indent:
+                column_prop_indent = indent
+        # A line deeper than the column's own properties sits inside one of its child
+        # blocks (`variation X`, a multi-line annotation value): not the column's.
+        in_column_child = (
+            current_column is not None and column_prop_indent is not None and indent > column_prop_indent
+        )
+
         measure_match = _MEASURE_RE.match(stripped)
         if measure_match:
             current_column = None
@@ -429,6 +446,7 @@ def parse_table_file(
             name = normalize_identifier(_unquote(column_match.group(1)))
             expr = column_match.group(2)  # None => plain column; else a CALCULATED column
             current_column = Column(name=name, description=take_doc())
+            column_indent, column_prop_indent = indent, None
             if expr is not None:
                 current_column.constraints.append("CALCULATED")
             known = {c.name for c in table_node.columns}
@@ -446,13 +464,13 @@ def parse_table_file(
             continue
 
         datatype_match = _DATATYPE_RE.match(stripped)
-        if datatype_match and current_column is not None:
+        if datatype_match and current_column is not None and not in_column_child:
             current_column.data_type = datatype_match.group(1)
             i += 1
             continue
 
         hidden_match = _IS_HIDDEN_RE.match(stripped)
-        if hidden_match and current_column is not None:
+        if hidden_match and current_column is not None and not in_column_child:
             # no value is the bare shorthand `isHidden`, which means true
             if (hidden_match.group(1) or "true").strip().lower() == "true":
                 hidden_cols.add(current_column.name)  # a hidden data column (issue #27)
