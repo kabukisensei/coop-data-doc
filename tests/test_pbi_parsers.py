@@ -767,6 +767,53 @@ def test_tmdl_malformed_measure_header_without_an_expression_still_warns(tmp_pat
     assert not any(n.id.startswith("measure:") for n in g.nodes.values())
 
 
+def test_tmdl_unterminated_quoted_name_is_not_taken_as_a_bare_name(tmp_path):
+    # a name that opens a quote and never closes it is unreadable: it warns, and no
+    # object named with the stray quote is documented
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "expression 'Unterminated = 1\n"
+        "expression Good = 2\n"
+        "table Fact\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\tmeasure 'Unterminated = SUM(Fact[A])\n"
+        "\tmeasure 'NoExpression\n"
+        "\tcolumn 'Unterminated\n"
+        "\t\tdataType: string\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"] * 3
+    assert [w.message.split(":")[0] for w in warnings] == ["line 6", "line 7", "line 8"]
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"a": "int64"}
+    assert g.nodes["semantic_model:sales"].metadata["expressions"] == {"good": "2"}
+
+
+def test_tmdl_bare_name_stops_at_the_equals_sign(tmp_path):
+    # `column Calc=1` is a calculated column `Calc`, not a plain column named `Calc=1`
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "expression Rate=3\n"
+        "table Fact\n"
+        "\tcolumn Calc=1\n"
+        "\t\tdataType: int64\n"
+        "\tcolumn 'A = B'\n"
+        "\t\tdataType: string\n"
+        "\tmeasure Total=SUM(Fact[Calc])\n"
+        "\tmeasure 'C = D' = 1\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"calc": "int64", "a = b": "string"}
+    assert table.metadata["calculated_columns"] == {"calc": "1"}
+    assert g.nodes["measure:sales.total"].metadata["dax"] == "SUM(Fact[Calc])"
+    assert g.nodes["measure:sales.c = d"].metadata["dax"] == "1"
+    assert g.nodes["semantic_model:sales"].metadata["expressions"] == {"rate": "3"}
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]

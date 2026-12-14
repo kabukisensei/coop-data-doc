@@ -34,15 +34,18 @@ _TABLE_RE = re.compile(r"^table\s+(.+?)\s*$")
 # A quoted TMDL name escapes its own quote by doubling it (`'Bob''s total'`), so a
 # quoted name is any run of non-quote chars or doubled quotes between the outer quotes.
 _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
+# An unquoted name has no quote, whitespace or `=`: an unterminated quoted name
+# (`'Unterminated`) is not a name, and `Calc=1` is the name `Calc` then its `=`.
+_BARE_NAME = r"[^'\"\s=]+"
 # A measure header. Group 2 (the `= <DAX>` tail) is None for a measure with no
 # expression (`measure 'Blank'`), which is valid TMDL: its DAX is empty.
-_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|\S+)\s*(?:=\s*(.*))?$")
+_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
 # A line that is only backticks: TMDL's multi-line expression delimiter
 # (``measure 'X' = ```` … ```` ``). The fence chars are NOT part of the DAX.
 _FENCE_RE = re.compile(r"^`{3,}$")
 # A column header. Group 2 (the `= <DAX>` tail) is present only for a CALCULATED column
 # (`column Name = <expression>`, analogous to a measure); plain columns leave it None.
-_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|\S+)\s*(?:=\s*(.*))?$")
+_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
 # A line that opens a measure/column object (`measure …` / `column …`, not the
 # hierarchy level's `column: X` property): one the header patterns above cannot
 # read must warn, never drop the object silently.
@@ -56,7 +59,7 @@ _MODE_RE = re.compile(r"^mode\s*:\s*(\w+)")
 _ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$")
 _EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$")
 # a shared-expression block in expressions.tmdl: `expression 'Name' = …`
-_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|\S+)\s*=\s*(.*)$")
+_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|{_BARE_NAME})\s*=\s*(.*)$")
 _RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)")
 _FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$")
 _TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
