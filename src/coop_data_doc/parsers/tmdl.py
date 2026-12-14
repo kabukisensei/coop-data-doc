@@ -76,7 +76,7 @@ _CHILD_OBJECT_RE = re.compile(
 # shorthand form (`isHidden`, `isKey`, `isNullable`, `isAvailableInMdx`, … and
 # `keepUniqueRows`), meaning `<name>: true`, or a nameless/named child object header
 # (`kpi`, `variation X`). A DAX variable could be named the same, so these end the
-# body only by indentation (see _consume_expression).
+# body only at property depth with every bracket closed (see _consume_expression).
 _BARE_BOOLEAN_RE = re.compile(rf"^(?:is[A-Z]\w*|keepUniqueRows|kpi|variation\s+(?:{_QUOTED_NAME}|[\w-]+))$")
 
 
@@ -110,13 +110,76 @@ def _dedent(raw_lines: list[str]) -> str:
     return "\n".join(ln[common:] for ln in body)
 
 
+def _scan_brackets(line: str, depth: int, mode: str) -> tuple[int, str]:
+    """Bracket depth of a DAX expression after one more ``line`` of it: ``(`` ``[`` ``{``
+    opened and not yet closed, counted outside string literals, comments and names.
+    ``mode`` carries what is still open across lines: ``'"'`` inside a string literal,
+    ``"/*"`` inside a block comment, ``""`` otherwise. A whole ``'quoted table'`` or
+    ``[bracketed name]`` on the line is skipped as one name (a bracket inside it is a
+    character of the name); one with no close on its line is ordinary characters, as in
+    ``dax._clean``. Returns ``(depth, mode)``."""
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if mode == '"':
+            if ch == '"':
+                if line.startswith('""', i):
+                    i += 2  # a doubled quote is an escaped one, still inside the string
+                    continue
+                mode = ""
+            i += 1
+        elif mode == "/*":
+            end = line.find("*/", i)
+            if end == -1:
+                break
+            mode = ""
+            i = end + 2
+        elif ch == '"':
+            mode = '"'
+            i += 1
+        elif ch in "'[":
+            close = "'" if ch == "'" else "]"
+            j = i + 1
+            while j < n:
+                if line[j] == close:
+                    if line.startswith(close * 2, j):
+                        j += 2
+                        continue
+                    break
+                if close == "]" and line[j] == "[":
+                    j = n
+                    break
+                j += 1
+            if j < n:
+                i = j + 1
+                continue
+            if ch == "[":
+                depth += 1
+            i += 1
+        elif line.startswith("//", i) or line.startswith("--", i):
+            break
+        elif line.startswith("/*", i):
+            mode = "/*"
+            i += 2
+        else:
+            if ch in "({":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(depth - 1, 0)
+            i += 1
+    return depth, mode
+
+
 def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tuple[str, int]:
     """Consume a TMDL multi-line ``= <expression>`` body (measure OR calculated column),
     starting at ``i`` (the header line already passed). ``first`` is the text after ``=``.
-    A triple-backtick fence delimits the body; otherwise continuation lines that are
-    indented deeper than the header and are not properties belong to the expression. The
-    body stops before a property line (e.g. a column's ``dataType:``) so those still
-    attach to the object. Returns ``(dax, next_index)``."""
+    A triple-backtick fence delimits the body. Otherwise the body is the lines under the
+    header, by depth: a line deeper than the object's property lines is always part of
+    the expression; a line at property depth is part of it while a bracket the
+    expression opened is still unclosed, and once every bracket is closed a property
+    line there (e.g. a column's ``dataType:``, a bare ``isHidden``, ``annotation X = …``,
+    a ``kpi`` child object) ends the body, so it still attaches to the object. A line no
+    deeper than the header always ends it. Returns ``(dax, next_index)``."""
     if _FENCE_RE.match(first.strip()):
         body: list[str] = []
         while i < len(lines):
@@ -129,20 +192,31 @@ def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tu
             i += 1
         return _dedent(body), i
     dax_parts = [first] if first else []
-    body_indent: int | None = None  # shallowest continuation line seen so far
+    # Property depth is one level under the header: one more tab, or, in a file indented
+    # with spaces, as many spaces again as the header (a table child) has.
+    header_indent = lines[i - 1][:indent] if i else ""
+    property_depth = indent * 2 if header_indent and "\t" not in header_indent else indent + 1
+    depth, mode = _scan_brackets(first, 0, "")
     while i < len(lines):
         nxt = lines[i]
         inner = nxt.strip()
-        if inner and (_indent(nxt) <= indent or _PROPERTY_RE.match(inner) or _CHILD_OBJECT_RE.match(inner)):
-            break
-        # A bare boolean property (`isHidden`) or `kpi` ends the body when it sits
-        # shallower than every continuation line of the expression (or there are none
-        # yet). One at the body's depth or deeper is DAX — e.g. a VAR named `isActive`
-        # after RETURN, even when the expression's first line is indented deeper.
-        if inner and _BARE_BOOLEAN_RE.match(inner) and (body_indent is None or _indent(nxt) < body_indent):
-            break
         if inner:
-            body_indent = _indent(nxt) if body_indent is None else min(body_indent, _indent(nxt))
+            line_indent = _indent(nxt)
+            if line_indent <= indent:
+                break  # a sibling object or shallower: also bounds an unclosed bracket
+            # A bare word deeper than a property can be is DAX (a VAR named `isActive`
+            # returned on its own line); so is anything inside a still-open bracket.
+            if (
+                line_indent <= property_depth
+                and depth == 0
+                and (
+                    _PROPERTY_RE.match(inner)
+                    or _CHILD_OBJECT_RE.match(inner)
+                    or _BARE_BOOLEAN_RE.match(inner)
+                )
+            ):
+                break
+            depth, mode = _scan_brackets(inner, depth, mode)
             dax_parts.append(inner)
         i += 1
     return "\n".join(dax_parts).strip(), i

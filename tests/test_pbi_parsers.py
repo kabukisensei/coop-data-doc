@@ -610,6 +610,123 @@ def test_tmdl_variation_block_property_does_not_reach_its_column(tmp_path):
     assert {c.name: c.data_type for c in table.columns} == {"date": "dateTime", "later": "int64"}
 
 
+def _tmdl_measure_dax(tmp_path, *measure_lines: str) -> str:
+    """The stored DAX of the one measure in a table `Fact` made of these lines."""
+    g, warnings = _parse_one_tmdl_table(tmp_path, "Sales", "table Fact\n" + "".join(measure_lines))
+    assert not warnings
+    (measure,) = [n for n in g.nodes.values() if n.id.startswith("measure:")]
+    assert "hidden_columns" not in g.nodes["pbi_table:sales.fact"].metadata
+    return measure.metadata["dax"]
+
+
+def test_tmdl_bare_word_deeper_than_the_properties_is_dax(tmp_path):
+    # the VAR returned on its own line sits deeper than a property can: it is DAX even
+    # when the expression starts on the header line; the `isHidden` after it is not
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = VAR isActive = 1 RETURN\n",
+        "\t\t\tisActive\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "VAR isActive = 1 RETURN\nisActive"
+
+
+def test_tmdl_bare_property_after_a_closing_bracket_at_property_depth(tmp_path):
+    # the `)` at property depth closes the expression; the bare `isHidden` under it is
+    # the measure's property, not one more DAX line
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t)\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_kpi_after_a_closing_bracket_at_body_depth_stays_a_child_object(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t\t)\n",
+        "\t\tkpi\n",
+        "\t\t\ttargetExpression = 100\n",
+        "\t\t\tstatusExpression = IF([X] > 100, 1, 0)\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_expression_common_shapes_unchanged(tmp_path):
+    # the usual hand-formatted shape: body one level deeper, `)` back at property depth
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure X = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t)\n",
+        "\t\tformatString: 0\n",
+        "\t\tlineageTag: x\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_expression_starting_on_the_line_after_the_header(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure X =\n",
+        "\t\t\tVAR isBig = SUM(Fact[A]) > 10\n",
+        "\t\t\tRETURN\n",
+        "\t\t\t\tIF(\n",
+        "\t\t\t\t\tisBig,\n",
+        "\t\t\t\t\t1\n",
+        "\t\t\t\t)\n",
+        "\t\tisHidden\n",
+        "\t\tformatString: 0\n",
+    )
+    assert dax == "VAR isBig = SUM(Fact[A]) > 10\nRETURN\nIF(\nisBig,\n1\n)"
+
+
+def test_tmdl_property_like_line_inside_an_open_bracket_is_dax(tmp_path):
+    # while a bracket of the expression is open, a line at property depth continues it
+    # whatever it looks like; once the bracket closes, the next bare property ends it
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = IF(\n",
+        "\t\tisActive\n",
+        "\t\t, 1, 0)\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "IF(\nisActive\n, 1, 0)"
+
+
+def test_tmdl_brackets_in_strings_comments_and_names_do_not_keep_the_expression_open(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = \"(\" & [Rate (%] & 'T ('[A] -- note (\n",
+        '\t\t\t& "[" /* { */ // (\n',
+        "\t\tisHidden\n",
+        "\t\tformatString: 0\n",
+    )
+    assert dax == '"(" & [Rate (%] & \'T (\'[A] -- note (\n& "[" /* { */ // ('
+
+
+def test_tmdl_space_indented_expression_still_ends_at_its_properties(tmp_path):
+    # a file indented with spaces: the property depth is one level under the header,
+    # not one character
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "    measure X = CALCULATE(\n",
+        "            SUM(Fact[A])\n",
+        "        )\n",
+        "        isHidden\n",
+        "        formatString: 0\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A])\n)"
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]
