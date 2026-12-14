@@ -727,6 +727,46 @@ def test_tmdl_space_indented_expression_still_ends_at_its_properties(tmp_path):
     assert dax == "CALCULATE(\nSUM(Fact[A])\n)"
 
 
+def test_tmdl_measure_without_an_expression_is_kept(tmp_path):
+    # a measure header with no `=` is valid TMDL (an empty expression): the measure is
+    # documented with empty DAX and nothing is reported
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\tmeasure 'Blank'\n"
+        "\t\tformatString: 0\n"
+        "\n"
+        "\tmeasure Bare\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tmeasure 'After' = SUM(Fact[A])\n"
+        "\t\tformatString: 0\n",
+    )
+    assert not warnings
+    blank = g.nodes["measure:sales.blank"]
+    assert blank.display_name == "Blank"
+    assert blank.metadata["dax"] == "" and blank.metadata["home_table"] == "pbi_table:sales.fact"
+    assert g.nodes["measure:sales.bare"].metadata["dax"] == ""
+    assert g.nodes["measure:sales.after"].metadata["dax"] == "SUM(Fact[A])"
+    table = g.nodes["pbi_table:sales.fact"]
+    assert "hidden_columns" not in table.metadata and "measure_table" not in table.metadata
+
+
+def test_tmdl_malformed_measure_header_without_an_expression_still_warns(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n\tmeasure 'Bad name\n\t\tformatString: 0\n\tmeasure Two Words\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse", "tmdl_parse"]
+    assert "line 2" in warnings[0].message and "line 4" in warnings[1].message
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]

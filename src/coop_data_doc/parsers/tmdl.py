@@ -34,7 +34,9 @@ _TABLE_RE = re.compile(r"^table\s+(.+?)\s*$")
 # A quoted TMDL name escapes its own quote by doubling it (`'Bob''s total'`), so a
 # quoted name is any run of non-quote chars or doubled quotes between the outer quotes.
 _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
-_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|\S+)\s*=\s*(.*)$")
+# A measure header. Group 2 (the `= <DAX>` tail) is None for a measure with no
+# expression (`measure 'Blank'`), which is valid TMDL: its DAX is empty.
+_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|\S+)\s*(?:=\s*(.*))?$")
 # A line that is only backticks: TMDL's multi-line expression delimiter
 # (``measure 'X' = ```` … ```` ``). The fence chars are NOT part of the DAX.
 _FENCE_RE = re.compile(r"^`{3,}$")
@@ -489,7 +491,10 @@ def parse_table_file(
             # Consume the (possibly multi-line, possibly fenced) DAX body. The ``` fence
             # is a delimiter, never part of the DAX (capturing it splits the rendered code
             # box into empty fragments); see _consume_expression.
-            dax, i = _consume_expression(lines, i, indent, measure_match.group(2))
+            # A header with no `=` has no expression: nothing to consume, empty DAX.
+            dax = ""
+            if measure_match.group(2) is not None:
+                dax, i = _consume_expression(lines, i, indent, measure_match.group(2))
             measure = graph.add_node(
                 Node(
                     id=Node.make_id(NodeType.MEASURE, model_name, measure_name),
