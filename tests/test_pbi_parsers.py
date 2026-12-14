@@ -528,6 +528,383 @@ def test_tmdl_unreadable_object_header_warns(tmp_path):
     assert not any(n.id.startswith("measure:") for n in g.nodes.values())
 
 
+def test_tmdl_sibling_block_property_does_not_reach_the_previous_column(tmp_path):
+    # a hierarchy's bare `isHidden` belongs to the hierarchy: the column above it stays
+    # visible, so the table is not a measure-only table
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn A\n"
+        "\t\tdataType: string\n"
+        "\t\tsourceColumn: A\n"
+        "\n"
+        "\thierarchy H\n"
+        "\t\tisHidden\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\t\tlevel L\n"
+        "\t\t\tcolumn: A\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert "hidden_columns" not in table.metadata
+    assert "measure_table" not in table.metadata
+    assert {c.name: c.data_type for c in table.columns} == {"a": "string"}
+
+
+def test_tmdl_hidden_column_stays_hidden_and_still_makes_a_measure_table(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn A\n"
+        "\t\tdataType: string\n"
+        "\t\tisHidden\n"
+        "\t\tsourceColumn: A\n"
+        "\n"
+        "\thierarchy H\n"
+        "\t\tlevel L\n"
+        "\t\t\tcolumn: A\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert table.metadata["hidden_columns"] == ["a"]
+    assert table.metadata["measure_table"] is True
+
+
+def test_tmdl_variation_block_property_does_not_reach_its_column(tmp_path):
+    # a `variation` child block's own lines are not the column's properties; a column
+    # property written after the block still is
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n"
+        "\tcolumn Date\n"
+        "\t\tdataType: dateTime\n"
+        "\t\tsourceColumn: Date\n"
+        "\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\tisHidden\n"
+        "\t\t\tdataType: string\n"
+        "\t\t\trelationship: r1\n"
+        "\n"
+        "\tcolumn Later\n"
+        "\t\tvariation Variation\n"
+        "\t\t\tisDefault\n"
+        "\t\t\tisHidden\n"
+        "\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\tmeasure 'Z' = SUM(T[A])\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.t"]
+    assert "hidden_columns" not in table.metadata
+    assert "measure_table" not in table.metadata
+    assert {c.name: c.data_type for c in table.columns} == {"date": "dateTime", "later": "int64"}
+
+
+def _tmdl_measure_dax(tmp_path, *measure_lines: str) -> str:
+    """The stored DAX of the one measure in a table `Fact` made of these lines."""
+    g, warnings = _parse_one_tmdl_table(tmp_path, "Sales", "table Fact\n" + "".join(measure_lines))
+    assert not warnings
+    (measure,) = [n for n in g.nodes.values() if n.id.startswith("measure:")]
+    assert "hidden_columns" not in g.nodes["pbi_table:sales.fact"].metadata
+    return measure.metadata["dax"]
+
+
+def test_tmdl_bare_word_deeper_than_the_properties_is_dax(tmp_path):
+    # the VAR returned on its own line sits deeper than a property can: it is DAX even
+    # when the expression starts on the header line; the `isHidden` after it is not
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = VAR isActive = 1 RETURN\n",
+        "\t\t\tisActive\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "VAR isActive = 1 RETURN\nisActive"
+
+
+def test_tmdl_bare_property_after_a_closing_bracket_at_property_depth(tmp_path):
+    # the `)` at property depth closes the expression; the bare `isHidden` under it is
+    # the measure's property, not one more DAX line
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t)\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_kpi_after_a_closing_bracket_at_body_depth_stays_a_child_object(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t\t)\n",
+        "\t\tkpi\n",
+        "\t\t\ttargetExpression = 100\n",
+        "\t\t\tstatusExpression = IF([X] > 100, 1, 0)\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_expression_common_shapes_unchanged(tmp_path):
+    # the usual hand-formatted shape: body one level deeper, `)` back at property depth
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure X = CALCULATE(\n",
+        "\t\t\tSUM(Fact[A]),\n",
+        "\t\t\tFact[B] = 1\n",
+        "\t\t)\n",
+        "\t\tformatString: 0\n",
+        "\t\tlineageTag: x\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A]),\nFact[B] = 1\n)"
+
+
+def test_tmdl_expression_starting_on_the_line_after_the_header(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure X =\n",
+        "\t\t\tVAR isBig = SUM(Fact[A]) > 10\n",
+        "\t\t\tRETURN\n",
+        "\t\t\t\tIF(\n",
+        "\t\t\t\t\tisBig,\n",
+        "\t\t\t\t\t1\n",
+        "\t\t\t\t)\n",
+        "\t\tisHidden\n",
+        "\t\tformatString: 0\n",
+    )
+    assert dax == "VAR isBig = SUM(Fact[A]) > 10\nRETURN\nIF(\nisBig,\n1\n)"
+
+
+def test_tmdl_property_like_line_inside_an_open_bracket_is_dax(tmp_path):
+    # while a bracket of the expression is open, a line at property depth continues it
+    # whatever it looks like; once the bracket closes, the next bare property ends it
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = IF(\n",
+        "\t\tisActive\n",
+        "\t\t, 1, 0)\n",
+        "\t\tisHidden\n",
+    )
+    assert dax == "IF(\nisActive\n, 1, 0)"
+
+
+def test_tmdl_brackets_in_strings_comments_and_names_do_not_keep_the_expression_open(tmp_path):
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "\tmeasure 'X' = \"(\" & [Rate (%] & 'T ('[A] -- note (\n",
+        '\t\t\t& "[" /* { */ // (\n',
+        "\t\tisHidden\n",
+        "\t\tformatString: 0\n",
+    )
+    assert dax == '"(" & [Rate (%] & \'T (\'[A] -- note (\n& "[" /* { */ // ('
+
+
+def test_tmdl_space_indented_expression_still_ends_at_its_properties(tmp_path):
+    # a file indented with spaces: the property depth is one level under the header,
+    # not one character
+    dax = _tmdl_measure_dax(
+        tmp_path,
+        "    measure X = CALCULATE(\n",
+        "            SUM(Fact[A])\n",
+        "        )\n",
+        "        isHidden\n",
+        "        formatString: 0\n",
+    )
+    assert dax == "CALCULATE(\nSUM(Fact[A])\n)"
+
+
+def test_tmdl_measure_without_an_expression_is_kept(tmp_path):
+    # a measure header with no `=` is valid TMDL (an empty expression): the measure is
+    # documented with empty DAX and nothing is reported
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\n"
+        "\tmeasure 'Blank'\n"
+        "\t\tformatString: 0\n"
+        "\n"
+        "\tmeasure Bare\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tmeasure 'After' = SUM(Fact[A])\n"
+        "\t\tformatString: 0\n",
+    )
+    assert not warnings
+    blank = g.nodes["measure:sales.blank"]
+    assert blank.display_name == "Blank"
+    assert blank.metadata["dax"] == "" and blank.metadata["home_table"] == "pbi_table:sales.fact"
+    assert g.nodes["measure:sales.bare"].metadata["dax"] == ""
+    assert g.nodes["measure:sales.after"].metadata["dax"] == "SUM(Fact[A])"
+    table = g.nodes["pbi_table:sales.fact"]
+    assert "hidden_columns" not in table.metadata and "measure_table" not in table.metadata
+
+
+def test_tmdl_malformed_measure_header_without_an_expression_still_warns(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n\tmeasure 'Bad name\n\t\tformatString: 0\n\tmeasure Two Words\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse", "tmdl_parse"]
+    assert "line 2" in warnings[0].message and "line 4" in warnings[1].message
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+
+
+def test_tmdl_unterminated_quoted_name_is_not_taken_as_a_bare_name(tmp_path):
+    # a name that opens a quote and never closes it is unreadable: it warns, and no
+    # object named with the stray quote is documented
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "expression 'Unterminated = 1\n"
+        "expression Good = 2\n"
+        "table Fact\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\tmeasure 'Unterminated = SUM(Fact[A])\n"
+        "\tmeasure 'NoExpression\n"
+        "\tcolumn 'Unterminated\n"
+        "\t\tdataType: string\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"] * 3
+    assert [w.message.split(":")[0] for w in warnings] == ["line 6", "line 7", "line 8"]
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"a": "int64"}
+    assert g.nodes["semantic_model:sales"].metadata["expressions"] == {"good": "2"}
+
+
+def test_tmdl_bare_name_stops_at_the_equals_sign(tmp_path):
+    # `column Calc=1` is a calculated column `Calc`, not a plain column named `Calc=1`
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "expression Rate=3\n"
+        "table Fact\n"
+        "\tcolumn Calc=1\n"
+        "\t\tdataType: int64\n"
+        "\tcolumn 'A = B'\n"
+        "\t\tdataType: string\n"
+        "\tmeasure Total=SUM(Fact[Calc])\n"
+        "\tmeasure 'C = D' = 1\n",
+    )
+    assert not warnings
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"calc": "int64", "a = b": "string"}
+    assert table.metadata["calculated_columns"] == {"calc": "1"}
+    assert g.nodes["measure:sales.total"].metadata["dax"] == "SUM(Fact[Calc])"
+    assert g.nodes["measure:sales.c = d"].metadata["dax"] == "1"
+    assert g.nodes["semantic_model:sales"].metadata["expressions"] == {"rate": "3"}
+
+
+def test_tmdl_child_block_body_lines_are_not_object_headers(tmp_path):
+    # DAX lines inside a `kpi` or `formatStringDefinition` body that start with the
+    # word `measure` or `column` are not unreadable measure/column headers
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure 'With KPI' = SUM(Fact[A])\n"
+        "\t\tkpi\n"
+        "\t\t\ttargetExpression = 100\n"
+        "\t\t\tstatusExpression =\n"
+        "\t\t\t\t\tVAR measure = [With KPI]\n"
+        "\t\t\t\t\tVAR column = 100\n"
+        "\t\t\t\t\tRETURN\n"
+        "\t\t\t\t\t\tIF(\n"
+        "\t\t\t\t\t\t\tmeasure > column,\n"
+        "\t\t\t\t\t\t\t1,\n"
+        "\t\t\t\t\t\t\t0\n"
+        "\t\t\t\t\t\t)\n"
+        "\n"
+        "\tmeasure 'Formatted' = SUM(Fact[A])\n"
+        "\t\tformatStringDefinition =\n"
+        "\t\t\t\tVAR column = SELECTEDVALUE(Fact[Fmt])\n"
+        "\t\t\t\tRETURN\n"
+        '\t\t\t\t\tcolumn & "0"\n'
+        "\t\tlineageTag: x\n",
+    )
+    assert not warnings
+    assert g.nodes["measure:sales.with kpi"].metadata["dax"] == "SUM(Fact[A])"
+    assert g.nodes["measure:sales.formatted"].metadata["dax"] == "SUM(Fact[A])"
+    assert sorted(n.id for n in g.nodes.values() if n.id.startswith("measure:")) == [
+        "measure:sales.formatted",
+        "measure:sales.with kpi",
+    ]
+    assert g.nodes["pbi_table:sales.fact"].columns == []
+
+
+def test_tmdl_calculation_item_body_lines_are_not_object_headers(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table 'Time Intelligence'\n"
+        "\tcalculationGroup\n"
+        "\t\tprecedence: 1\n"
+        "\n"
+        "\t\tcalculationItem Current = SELECTEDMEASURE()\n"
+        "\n"
+        "\t\tcalculationItem Doubled =\n"
+        "\t\t\t\tVAR measure = SELECTEDMEASURE()\n"
+        "\t\t\t\tRETURN\n"
+        "\t\t\t\t\tmeasure * 2\n"
+        "\n"
+        "\tcolumn Name\n"
+        "\t\tdataType: string\n",
+    )
+    assert not warnings
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+    table = g.nodes["pbi_table:sales.time intelligence"]
+    assert {c.name: c.data_type for c in table.columns} == {"name": "string"}
+
+
+def test_tmdl_level_column_property_with_a_space_before_the_colon(tmp_path):
+    # `column : Year` in a hierarchy level is the level's property, as `column: Year` is;
+    # a header no pattern reads, at the table's child depth, still warns (tabs or spaces)
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tcolumn Year\n"
+        "\t\tdataType: int64\n"
+        "\thierarchy H\n"
+        "\t\tlevel Year\n"
+        "\t\t\tcolumn : Year\n"
+        "\tmeasure 'Unterminated name = SUM(Fact[A])\n"
+        "\tcolumn 'Bad name\n"
+        "\t\tdataType: string\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse", "tmdl_parse"]
+    assert [w.message.split(":")[0] for w in warnings] == ["line 7", "line 8"]
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"year": "int64"}
+
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path / "spaces",
+        "Sales",
+        "table Fact\n    lineageTag: x\n    measure 'Unterminated name = SUM(Fact[A])\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"]
+    assert "line 3" in warnings[0].message
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]
@@ -1922,3 +2299,72 @@ def test_extract_whole_row_tables_reads_distinct_and_values_table_arguments():
         == set()
     )
     assert extract_whole_row_tables("COUNTROWS(DISTINCT('O''Brien'))", {"obrien"}) == {"obrien"}
+
+
+def _tmdl_table_t(tmp_path, text: str):
+    g, warnings = _parse_one_tmdl_table(tmp_path, "Sales", text)
+    assert not warnings
+    return g.nodes["pbi_table:sales.t"], g
+
+
+def test_tmdl_dax_name_with_an_inner_bracket_keeps_the_properties_out_of_the_dax(tmp_path):
+    # `[Price [USD]]]` is one DAX name (`]]` is an escaped `]`); a `[` inside it is a
+    # character of the name, so the expression is closed and `formatString:` is a property
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table T\n\tmeasure 'X' = SUM(Fact[Price [USD]]])\n\t\tformatString: 0\n\n\tmeasure 'Y' = 1\n",
+    )
+    assert not warnings
+    dax = {n.name: n.metadata["dax"] for n in g.nodes.values() if n.id.startswith("measure:")}
+    assert dax == {"x": "SUM(Fact[Price [USD]]])", "y": "1"}
+
+
+def test_tmdl_calculated_column_with_an_inner_bracket_keeps_its_data_type_and_hidden(tmp_path):
+    table, _ = _tmdl_table_t(
+        tmp_path,
+        "table T\n\tcolumn C = Fact[Margin [%]]] * 2\n\t\tdataType: double\n\t\tisHidden\n",
+    )
+    assert {c.name: c.data_type for c in table.columns} == {"c": "double"}
+    assert table.metadata.get("hidden_columns") == ["c"]
+
+
+def test_tmdl_properties_indented_with_spaces_under_a_tab_header_still_end_the_expression(tmp_path):
+    # a file whose header uses a tab and whose properties use spaces: the raw character
+    # count of the property lines is larger, but `dataType:` and a bare `isHidden` are
+    # still the column's properties, never DAX
+    table, _ = _tmdl_table_t(
+        tmp_path,
+        "table T\n\tcolumn C = Fact[A] + 1\n\t    dataType: int64\n\t    isHidden\n",
+    )
+    assert {c.name: c.data_type for c in table.columns} == {"c": "int64"}
+    assert table.metadata.get("hidden_columns") == ["c"]
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path / "m",
+        "Sales",
+        "table Fact\n\tmeasure 'X' = SUM(Fact[A])\n\t        formatString: 0\n\t        annotation Note = hi\n",
+    )
+    assert not warnings
+    (measure,) = [n for n in g.nodes.values() if n.id.startswith("measure:")]
+    assert measure.metadata["dax"] == "SUM(Fact[A])"
+
+
+def test_tmdl_property_like_line_inside_an_open_string_or_comment_is_dax(tmp_path):
+    # a line that reads like a property but sits inside a multi-line string literal or a
+    # block comment is part of that text, so the expression does not end there
+    dax = _tmdl_measure_dax(
+        tmp_path / "s",
+        "\tmeasure 'X' = \"a\n",
+        "\t\tisHidden\n",
+        '\t\t\tb"\n',
+        "\t\tformatString: 0\n",
+    )
+    assert dax == '"a\nisHidden\nb"'
+    dax = _tmdl_measure_dax(
+        tmp_path / "c",
+        "\tmeasure 'X' = 1 /* a\n",
+        "\t\tdataType: int64\n",
+        "\t\t\tb */\n",
+        "\t\tformatString: 0\n",
+    )
+    assert dax == "1 /* a\ndataType: int64\nb */"
