@@ -151,9 +151,6 @@ def _scan_brackets(line: str, depth: int, mode: str) -> tuple[int, str]:
                         j += 2
                         continue
                     break
-                if close == "]" and line[j] == "[":
-                    j = n
-                    break
                 j += 1
             if j < n:
                 i = j + 1
@@ -210,14 +207,17 @@ def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tu
             if line_indent <= indent:
                 break  # a sibling object or shallower: also bounds an unclosed bracket
             # A bare word deeper than a property can be is DAX (a VAR named `isActive`
-            # returned on its own line); so is anything inside a still-open bracket.
+            # returned on its own line); so is anything inside a still-open bracket,
+            # string or comment. A `name: value` property or a child object cannot be
+            # DAX, so it ends the body at any indent (a file may indent its properties
+            # with spaces under a tab header).
             if (
-                line_indent <= property_depth
-                and depth == 0
+                depth == 0
+                and not mode
                 and (
                     _PROPERTY_RE.match(inner)
                     or _CHILD_OBJECT_RE.match(inner)
-                    or _BARE_BOOLEAN_RE.match(inner)
+                    or (line_indent <= property_depth and _BARE_BOOLEAN_RE.match(inner))
                 )
             ):
                 break
