@@ -380,6 +380,8 @@ def parse_table_file(
     column_indent = 0  # indent of current_column's header line
     # indent of current_column's own property lines (its shallowest deeper line so far)
     column_prop_indent: int | None = None
+    # indent of the current table's direct children (its first indented line)
+    table_child_indent: int | None = None
     pending_doc: list[str] = []  # accumulates `///` doc-comment lines
     measure_count = 0  # measures under the current table (issue #27)
     hidden_cols: set[str] = set()  # names of hidden columns under the current table
@@ -413,6 +415,7 @@ def parse_table_file(
                 _mark_measure_table(table_node, measure_count, hidden_cols)
                 measure_count = 0
                 hidden_cols = set()
+                table_child_indent = None
                 name = _unquote(table_match.group(1))
                 table_desc = take_doc()
                 table_node = graph.add_node(
@@ -469,6 +472,8 @@ def parse_table_file(
         if table_node is None:
             i += 1
             continue
+        if table_child_indent is None and indent > 0:
+            table_child_indent = indent
 
         if current_column is not None:
             if indent <= column_indent:
@@ -650,7 +655,11 @@ def parse_table_file(
         if stripped.startswith("column"):
             current_column = None
         header_match = _OBJECT_HEADER_RE.match(stripped)
-        if header_match:
+        # Only a table's direct child can be a measure/column object. A deeper line is
+        # inside a body no branch above consumed (a `kpi` or `formatStringDefinition`
+        # expression, a `calculationItem`), where a DAX line may start with either
+        # word; `column : Year` is a hierarchy level's property.
+        if header_match and indent == table_child_indent and not _PROPERTY_RE.match(stripped):
             # a measure/column header no pattern above could read: the object is
             # missing from the docs, so say so (never silently healthy)
             warnings.append(

@@ -814,6 +814,97 @@ def test_tmdl_bare_name_stops_at_the_equals_sign(tmp_path):
     assert g.nodes["semantic_model:sales"].metadata["expressions"] == {"rate": "3"}
 
 
+def test_tmdl_child_block_body_lines_are_not_object_headers(tmp_path):
+    # DAX lines inside a `kpi` or `formatStringDefinition` body that start with the
+    # word `measure` or `column` are not unreadable measure/column headers
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure 'With KPI' = SUM(Fact[A])\n"
+        "\t\tkpi\n"
+        "\t\t\ttargetExpression = 100\n"
+        "\t\t\tstatusExpression =\n"
+        "\t\t\t\t\tVAR measure = [With KPI]\n"
+        "\t\t\t\t\tVAR column = 100\n"
+        "\t\t\t\t\tRETURN\n"
+        "\t\t\t\t\t\tIF(\n"
+        "\t\t\t\t\t\t\tmeasure > column,\n"
+        "\t\t\t\t\t\t\t1,\n"
+        "\t\t\t\t\t\t\t0\n"
+        "\t\t\t\t\t\t)\n"
+        "\n"
+        "\tmeasure 'Formatted' = SUM(Fact[A])\n"
+        "\t\tformatStringDefinition =\n"
+        "\t\t\t\tVAR column = SELECTEDVALUE(Fact[Fmt])\n"
+        "\t\t\t\tRETURN\n"
+        '\t\t\t\t\tcolumn & "0"\n'
+        "\t\tlineageTag: x\n",
+    )
+    assert not warnings
+    assert g.nodes["measure:sales.with kpi"].metadata["dax"] == "SUM(Fact[A])"
+    assert g.nodes["measure:sales.formatted"].metadata["dax"] == "SUM(Fact[A])"
+    assert sorted(n.id for n in g.nodes.values() if n.id.startswith("measure:")) == [
+        "measure:sales.formatted",
+        "measure:sales.with kpi",
+    ]
+    assert g.nodes["pbi_table:sales.fact"].columns == []
+
+
+def test_tmdl_calculation_item_body_lines_are_not_object_headers(tmp_path):
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table 'Time Intelligence'\n"
+        "\tcalculationGroup\n"
+        "\t\tprecedence: 1\n"
+        "\n"
+        "\t\tcalculationItem Current = SELECTEDMEASURE()\n"
+        "\n"
+        "\t\tcalculationItem Doubled =\n"
+        "\t\t\t\tVAR measure = SELECTEDMEASURE()\n"
+        "\t\t\t\tRETURN\n"
+        "\t\t\t\t\tmeasure * 2\n"
+        "\n"
+        "\tcolumn Name\n"
+        "\t\tdataType: string\n",
+    )
+    assert not warnings
+    assert not any(n.id.startswith("measure:") for n in g.nodes.values())
+    table = g.nodes["pbi_table:sales.time intelligence"]
+    assert {c.name: c.data_type for c in table.columns} == {"name": "string"}
+
+
+def test_tmdl_level_column_property_with_a_space_before_the_colon(tmp_path):
+    # `column : Year` in a hierarchy level is the level's property, as `column: Year` is;
+    # a header no pattern reads, at the table's child depth, still warns (tabs or spaces)
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tcolumn Year\n"
+        "\t\tdataType: int64\n"
+        "\thierarchy H\n"
+        "\t\tlevel Year\n"
+        "\t\t\tcolumn : Year\n"
+        "\tmeasure 'Unterminated name = SUM(Fact[A])\n"
+        "\tcolumn 'Bad name\n"
+        "\t\tdataType: string\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse", "tmdl_parse"]
+    assert [w.message.split(":")[0] for w in warnings] == ["line 7", "line 8"]
+    table = g.nodes["pbi_table:sales.fact"]
+    assert {c.name: c.data_type for c in table.columns} == {"year": "int64"}
+
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path / "spaces",
+        "Sales",
+        "table Fact\n    lineageTag: x\n    measure 'Unterminated name = SUM(Fact[A])\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"]
+    assert "line 3" in warnings[0].message
+
+
 def test_tmdl_partition_sources():
     graph, warnings = parse_all()
     dim = graph.nodes["pbi_table:sales.dim_customer"]
