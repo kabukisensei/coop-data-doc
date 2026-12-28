@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from coop_data_doc import __version__
+from coop_data_doc.atomic import atomic_write_text
 from coop_data_doc.config import ParseWarning
 
 if TYPE_CHECKING:
@@ -257,10 +258,10 @@ class ParseCache:
             "cache": {key: entries[key].model_dump() for key in sorted(entries)},
         }
         try:
-            self.path.write_text(
-                json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-                newline="\n",
+            # replaced, never truncated in place: a reader or a crash mid-write
+            # sees the previous cache, not an empty or partial file (#149)
+            atomic_write_text(
+                self.path, json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
             )
         except OSError as exc:
             self.warnings.append(
