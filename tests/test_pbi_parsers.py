@@ -2406,3 +2406,77 @@ def test_tmdl_property_like_line_inside_an_open_string_or_comment_is_dax(tmp_pat
         "\t\tformatString: 0\n",
     )
     assert dax == "1 /* a\ndataType: int64\nb */"
+
+
+def test_tmdl_declarations_inside_nested_bodies_are_not_table_members(tmp_path):
+    # issue #159: only a direct child of the table is a measure, column or partition; the
+    # same words deeper down are text of a child block, with tabs or with spaces
+    text = (
+        "table Fact\n"
+        "\tlineageTag: x\n"
+        "\n"
+        "\tcolumn A\n"
+        "\t\tannotation Note =\n"
+        "\t\t\t\tcolumn Phantom = 1\n"
+        "\t\t\t\tcolumn 'Phantom\n"
+        "\t\tdataType: int64\n"
+        "\t\tisHidden\n"
+        "\n"
+        "\tmeasure 'Blank'\n"
+        "\t\tdetailRowsDefinition =\n"
+        "\t\t\t\t/*\n"
+        "\t\t\t\tmeasure Ghost = 1\n"
+        "\t\t\t\tpartition Ghost = m\n"
+        "\t\t\t\t*/\n"
+        "\t\t\t\tFact\n"
+        "\n"
+        "\tmeasure Last = [Blank]\n"
+    )
+    for name, source in (("tabs", text), ("spaces", text.replace("\t", "    "))):
+        g, warnings = _parse_one_tmdl_table(tmp_path / name, "Sales", source)
+        assert not warnings, name
+        dax = {n.name: n.metadata["dax"] for n in g.nodes.values() if n.id.startswith("measure:")}
+        assert dax == {"blank": "", "last": "[Blank]"}, name
+        table = g.nodes["pbi_table:sales.fact"]
+        # the column's own properties below its annotation still reach it
+        assert {c.name: c.data_type for c in table.columns} == {"a": "int64"}, name
+        assert table.metadata["hidden_columns"] == ["a"], name
+        assert "partitions" not in table.metadata, name
+
+
+def test_tmdl_members_shallower_than_the_first_line_of_the_table_are_kept(tmp_path):
+    # an over-indented first property does not set the depth of the table's members: a
+    # shallower line cannot be inside anything, so its object is read (or reported)
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\t\tlineageTag: x\n"
+        "\tcolumn A\n"
+        "\t\tdataType: int64\n"
+        "\tmeasure Total = SUM(Fact[A])\n"
+        "\tmeasure 'Bad name\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"]
+    assert "line 6" in warnings[0].message
+    assert [n.id for n in g.nodes.values() if n.id.startswith("measure:")] == ["measure:sales.total"]
+    assert {c.name: c.data_type for c in g.nodes["pbi_table:sales.fact"].columns} == {"a": "int64"}
+
+
+def test_tmdl_member_indented_with_other_whitespace_is_reported_not_dropped(tmp_path):
+    # tabs mixed with spaces: `    measure Odd` may be a member of the table or text inside
+    # the block above, so it is neither documented nor lost without a word
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "table Fact\n"
+        "\tmeasure Total = 1\n"
+        "\t\tformatStringDefinition =\n"
+        "            VAR column = 1\n"
+        "            RETURN\n"
+        "            column > 0\n"
+        "    measure Odd = 2\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse"]
+    assert "line 7" in warnings[0].message and "measure Odd = 2" in warnings[0].message
+    assert [n.id for n in g.nodes.values() if n.id.startswith("measure:")] == ["measure:sales.total"]

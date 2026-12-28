@@ -382,8 +382,9 @@ def parse_table_file(
     column_indent = 0  # indent of current_column's header line
     # indent of current_column's own property lines (its shallowest deeper line so far)
     column_prop_indent: int | None = None
-    # indent of the current table's direct children (its first indented line)
+    # indent of the current table's direct children (its shallowest indented line so far)
     table_child_indent: int | None = None
+    table_child_space = ""  # that line's leading whitespace itself (tabs or spaces)
     pending_doc: list[str] = []  # accumulates `///` doc-comment lines
     measure_count = 0  # measures under the current table (issue #27)
     hidden_cols: set[str] = set()  # names of hidden columns under the current table
@@ -474,8 +475,14 @@ def parse_table_file(
         if table_node is None:
             i += 1
             continue
-        if table_child_indent is None and indent > 0:
+        if indent > 0 and (table_child_indent is None or indent < table_child_indent):
             table_child_indent = indent
+            table_child_space = raw[:indent]
+        # Only a table's direct child can be a measure/column/partition object. A deeper
+        # line is inside a body no branch below consumes (a `kpi` or
+        # `formatStringDefinition` expression, a `calculationItem`, an annotation value),
+        # where a line of DAX, a comment or text may start with any of those words.
+        is_table_child = table_child_indent is None or indent <= table_child_indent
 
         if current_column is not None:
             if indent <= column_indent:
@@ -491,7 +498,7 @@ def parse_table_file(
             current_column is not None and column_prop_indent is not None and indent > column_prop_indent
         )
 
-        measure_match = _MEASURE_RE.match(stripped)
+        measure_match = _MEASURE_RE.match(stripped) if is_table_child else None
         if measure_match:
             current_column = None
             measure_name = _unquote(measure_match.group(1))
@@ -530,7 +537,7 @@ def parse_table_file(
             )
             continue
 
-        column_match = _COLUMN_RE.match(stripped)
+        column_match = _COLUMN_RE.match(stripped) if is_table_child else None
         if column_match:
             name = normalize_identifier(_unquote(column_match.group(1)))
             expr = column_match.group(2)  # None => plain column; else a CALCULATED column
@@ -570,7 +577,7 @@ def parse_table_file(
             i += 1
             continue
 
-        partition_match = _PARTITION_RE.match(stripped)
+        partition_match = _PARTITION_RE.match(stripped) if is_table_child else None
         if partition_match:
             current_column = None
             partition_type = partition_match.group(2).lower()
@@ -652,16 +659,11 @@ def parse_table_file(
             pending_doc.clear()
             continue
 
-        # Safety net: an unrecognized `column …` header must not let its following
-        # property lines (e.g. `dataType:`) bleed into the PREVIOUS column (issue #8).
-        if stripped.startswith("column"):
-            current_column = None
+        # An unrecognized `column …` header needs no reset of current_column (issue #8):
+        # as a table child it already ended the previous column's block above.
         header_match = _OBJECT_HEADER_RE.match(stripped)
-        # Only a table's direct child can be a measure/column object. A deeper line is
-        # inside a body no branch above consumed (a `kpi` or `formatStringDefinition`
-        # expression, a `calculationItem`), where a DAX line may start with either
-        # word; `column : Year` is a hierarchy level's property.
-        if header_match and indent == table_child_indent and not _PROPERTY_RE.match(stripped):
+        # `column : Year` is a hierarchy level's property
+        if header_match and is_table_child and not _PROPERTY_RE.match(stripped):
             # a measure/column header no pattern above could read: the object is
             # missing from the docs, so say so (never silently healthy)
             warnings.append(
@@ -670,6 +672,23 @@ def parse_table_file(
                     message=(
                         f"line {i + 1}: {header_match.group(1)} header not recognized, "
                         f"object skipped: {stripped[:120]}"
+                    ),
+                    category="tmdl_parse",
+                )
+            )
+        elif (
+            not is_table_child
+            and not raw.startswith(table_child_space)
+            and any(regex.match(stripped) for regex in (_MEASURE_RE, _COLUMN_RE, _PARTITION_RE))
+        ):
+            # tabs mixed with spaces: a declaration that is neither level with the
+            # table's members nor provably inside one is reported, never guessed
+            warnings.append(
+                ParseWarning(
+                    file=entry.path,
+                    message=(
+                        f"line {i + 1}: indented with different whitespace than the other members "
+                        f"of {table_node.name}, object skipped: {stripped[:120]}"
                     ),
                     category="tmdl_parse",
                 )

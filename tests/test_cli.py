@@ -1402,3 +1402,62 @@ def test_a_retired_reviews_list_is_a_warning_and_a_stale_findings_page_goes(tmp_
     diagnostics = json.loads((tmp_path / "data-docs" / "diagnostics.json").read_text(encoding="utf-8"))
     assert "reviews_retired" in json.dumps(diagnostics)
     assert run(["build", "--non-interactive", "--reviews", "x.json"], tmp_path).exit_code == 2
+
+
+def _strict_scan_of_a_model(base: Path, files: dict[str, str]) -> dict:
+    """graph.json of a clean `scan --strict` over a Power BI repo whose one semantic
+    model, `Model`, has these `definition/tables` files."""
+    tables = base / "pbi-repo" / "Model.SemanticModel" / "definition" / "tables"
+    tables.mkdir(parents=True)
+    for name, text in files.items():
+        (tables / name).write_text(text, encoding="utf-8")
+    (base / "coop-data-doc.yml").write_text(
+        """\
+project_name: One Model
+repos:
+  powerbi:
+    path: ./pbi-repo
+    include: ["**/*.tmdl"]
+output:
+  dir: ./data-docs
+  site_dir: ./site
+""",
+        encoding="utf-8",
+    )
+    result = run(["scan", "--non-interactive", "--strict"], base)
+    assert result.exit_code == 0, result.output
+    assert "No issues found" in result.output
+    return json.loads((base / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+
+
+def test_strict_scan_ignores_declarations_inside_a_nested_format_expression(tmp_path: Path):
+    # issue #159: comment lines in a formatStringDefinition body that read like a
+    # measure and a column are text, not members of the table
+    comment = "\t\t\t\t/*\n\t\t\t\tmeasure Ghost\n\t\t\t\tcolumn Phantom\n\t\t\t\t*/\n"
+    for name, body in (("comment", comment), ("control", "")):
+        graph = _strict_scan_of_a_model(
+            tmp_path / name,
+            {
+                "Sales.tmdl": "table Sales\n"
+                "\tcolumn Amount\n"
+                "\t\tdataType: int64\n"
+                "\t\tsourceColumn: [Amount]\n"
+                "\n"
+                "\tmeasure Actual = 1\n"
+                "\t\tformatStringDefinition =\n" + body + '\t\t\t\t"#,##0"\n'
+                "\tmeasure Control = [Actual] + 1\n"
+                "\n"
+                "\tpartition Sales = calculated\n"
+                "\t\tmode: import\n"
+                "\t\tsource =\n"
+                '\t\t\tROW("Amount", 1)\n'
+            },
+        )
+        measures = {i: n for i, n in graph["nodes"].items() if n["node_type"] == "measure"}
+        assert set(measures) == {"measure:model.actual", "measure:model.control"}, name
+        assert measures["measure:model.control"]["metadata"]["dax"] == "[Actual] + 1"
+        assert [c["name"] for c in graph["nodes"]["pbi_table:model.sales"]["columns"]] == ["amount"]
+        references = [
+            (e["source_id"], e["target_id"]) for e in graph["edges"] if e["edge_type"] == "references"
+        ]
+        assert references == [("measure:model.control", "measure:model.actual")]
