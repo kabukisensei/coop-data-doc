@@ -2480,3 +2480,83 @@ def test_tmdl_member_indented_with_other_whitespace_is_reported_not_dropped(tmp_
     assert [w.category for w in warnings] == ["tmdl_parse"]
     assert "line 7" in warnings[0].message and "measure Odd = 2" in warnings[0].message
     assert [n.id for n in g.nodes.values() if n.id.startswith("measure:")] == ["measure:sales.total"]
+
+
+def test_tmdl_unreadable_header_warns_in_any_keyword_case(tmp_path):
+    # issue #160: the report of a header no pattern reads does not depend on its case
+    g, warnings = _parse_one_tmdl_table(
+        tmp_path,
+        "Sales",
+        "TABLE Fact\n"
+        "\tMEASURE 'Unterminated = SUM(Fact[A])\n"
+        "\tCoLuMn 'Unterminated\n"
+        "\thierarchy H\n"
+        "\t\tlevel Year\n"
+        "\t\t\tCOLUMN : Year\n",
+    )
+    assert [w.category for w in warnings] == ["tmdl_parse", "tmdl_parse"]
+    assert [w.message.split(":")[0] for w in warnings] == ["line 2", "line 3"]
+    assert "pbi_table:sales.fact" in g.nodes
+
+
+def test_tmdl_model_level_keywords_in_any_case(tmp_path):
+    # issue #160: relationships, shared expressions and entity partitions too
+    def parsed(name: str, k) -> tuple[dict, dict]:
+        defn = tmp_path / name / "Sales.SemanticModel" / "definition"
+        defn.mkdir(parents=True)
+        (defn / "model.tmdl").write_text(
+            f"{k('relationship')} r1\n"
+            f"\t{k('isActive')}: false\n"
+            f"\t{k('crossFilteringBehavior')}: {k('bothDirections')}\n"
+            f"\t{k('fromCardinality')}: {k('one')}\n"
+            f"\t{k('toCardinality')}: {k('many')}\n"
+            f"\t{k('fromColumn')}: Fact.Key\n"
+            f"\t{k('toColumn')}: 'Dim Date'.Key\n"
+            "\n"
+            f"{k('expression')} 'My Source' =\n"
+            "\t\tlet\n"
+            "\t\t    Annotation = 1,\n"
+            "\t\t    Source = Annotation\n"
+            "\t\tin\n"
+            "\t\t    Source\n"
+            f"\t{k('annotation')} Note = x\n"
+            "\n"
+            f"{k('table')} Fact\n"
+            f"\t{k('partition')} p = {k('entity')}\n"
+            f"\t\t{k('mode')}: {k('directQuery')}\n"
+            f"\t\t{k('source')}\n"
+            f"\t\t\t{k('entityName')}: Orders\n"
+            f"\t\t\t{k('expressionSource')}: 'My Source'\n",
+            encoding="utf-8",
+        )
+        config = Config(repos={"pbi": RepoConfig(path=str(tmp_path / name), include=["**/*.tmdl"])})
+        g = LineageGraph()
+        assert not parse_tmdl(crawl(config)[0].by_kind(FileKind.TMDL), g)
+        metadata = [dict(g.nodes[i].metadata) for i in ("semantic_model:sales", "pbi_table:sales.fact")]
+        for item in metadata:  # the hashes of the file's own text
+            item.pop("definition_hash", None)
+            item.pop("definition_hashes", None)
+        return metadata[0], metadata[1]
+
+    model, table = canonical = parsed("canonical", str)
+    # an M step may itself be named `Annotation`: it does not end the expression
+    assert model["expressions"] == {"my source": "let\nAnnotation = 1,\nSource = Annotation\nin\nSource"}
+    (relationship,) = model["relationships"]
+    assert relationship["active"] is False and relationship["bidirectional"] is True
+    assert table["entity_source"] == {"entity": "Orders", "expression": "My Source"}
+    assert parsed("upper", str.upper) == canonical
+
+
+def test_tmdl_keyword_case_does_not_cut_dax_short(tmp_path):
+    # a lone DAX word that only looks like a boolean property once its case is ignored
+    # (`island`) stays in the expression; `isHidden` in any case still ends it
+    dax = _tmdl_measure_dax(
+        tmp_path / "dax",
+        "\tmeasure 'X' =\n",
+        "\t\tVAR island = 1\n",
+        "\t\tRETURN\n",
+        "\t\tisland\n",
+        "\t\tISHIDDEN\n",
+        "\t\tFORMATSTRING: 0\n",
+    )
+    assert dax == "VAR island = 1\nRETURN\nisland"

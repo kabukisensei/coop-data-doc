@@ -30,7 +30,11 @@ from coop_data_doc.parsers.dax import link_calculated_tables, link_measures
 from coop_data_doc.parsers.mcode import extract_source, extract_sources
 from coop_data_doc.parsers.sql_common import collect_source_tables, decode_text, parse_batch
 
-_TABLE_RE = re.compile(r"^table\s+(.+?)\s*$")
+# TMDL is read case-insensitively (Microsoft writes the canonical camelCase, a hand-written
+# file may not): every keyword pattern below takes this flag. Only the matching ignores
+# case; names and expression bodies are captured as written.
+_ANY_CASE = re.IGNORECASE
+_TABLE_RE = re.compile(r"^table\s+(.+?)\s*$", _ANY_CASE)
 # A quoted TMDL name escapes its own quote by doubling it (`'Bob''s total'`), so a
 # quoted name is any run of non-quote chars or doubled quotes between the outer quotes.
 _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
@@ -39,34 +43,34 @@ _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
 _BARE_NAME = r"[^'\"\s=]+"
 # A measure header. Group 2 (the `= <DAX>` tail) is None for a measure with no
 # expression (`measure 'Blank'`), which is valid TMDL: its DAX is empty.
-_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
+_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$", _ANY_CASE)
 # A line that is only backticks: TMDL's multi-line expression delimiter
 # (``measure 'X' = ```` … ```` ``). The fence chars are NOT part of the DAX.
 _FENCE_RE = re.compile(r"^`{3,}$")
 # A column header. Group 2 (the `= <DAX>` tail) is present only for a CALCULATED column
 # (`column Name = <expression>`, analogous to a measure); plain columns leave it None.
-_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
+_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$", _ANY_CASE)
 # A line that opens a measure/column object (`measure …` / `column …`, not the
 # hierarchy level's `column: X` property): one the header patterns above cannot
 # read must warn, never drop the object silently.
-_OBJECT_HEADER_RE = re.compile(r"^(measure|column)\s")
-_DATATYPE_RE = re.compile(r"^dataType\s*:\s*(\S+)")
+_OBJECT_HEADER_RE = re.compile(r"^(measure|column)\s", _ANY_CASE)
+_DATATYPE_RE = re.compile(r"^dataType\s*:\s*(\S+)", _ANY_CASE)
 # `isHidden: true` or the bare boolean shorthand `isHidden` (= true).
-_IS_HIDDEN_RE = re.compile(r"^isHidden(?:\s*:\s*(\S+)|\s*$)")
-_PARTITION_RE = re.compile(r"^partition\s+(.+?)\s*=\s*(\w+)\s*$")
-_SOURCE_RE = re.compile(r"^source\s*=\s*(.*)$")
-_MODE_RE = re.compile(r"^mode\s*:\s*(\w+)")
-_ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$")
-_EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$")
+_IS_HIDDEN_RE = re.compile(r"^isHidden(?:\s*:\s*(\S+)|\s*$)", _ANY_CASE)
+_PARTITION_RE = re.compile(r"^partition\s+(.+?)\s*=\s*(\w+)\s*$", _ANY_CASE)
+_SOURCE_RE = re.compile(r"^source\s*=\s*(.*)$", _ANY_CASE)
+_MODE_RE = re.compile(r"^mode\s*:\s*(\w+)", _ANY_CASE)
+_ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$", _ANY_CASE)
+_EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$", _ANY_CASE)
 # a shared-expression block in expressions.tmdl: `expression 'Name' = …`
-_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|{_BARE_NAME})\s*=\s*(.*)$")
-_RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)")
-_FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$")
-_TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
-_IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)")
-_CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)")
-_FROM_CARDINALITY_RE = re.compile(r"^fromCardinality\s*:\s*(\w+)")
-_TO_CARDINALITY_RE = re.compile(r"^toCardinality\s*:\s*(\w+)")
+_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|{_BARE_NAME})\s*=\s*(.*)$", _ANY_CASE)
+_RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)", _ANY_CASE)
+_FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$", _ANY_CASE)
+_TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$", _ANY_CASE)
+_IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)", _ANY_CASE)
+_CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)", _ANY_CASE)
+_FROM_CARDINALITY_RE = re.compile(r"^fromCardinality\s*:\s*(\w+)", _ANY_CASE)
+_TO_CARDINALITY_RE = re.compile(r"^toCardinality\s*:\s*(\w+)", _ANY_CASE)
 _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
 # Child-object lines of a measure/column that are not `name: value` properties, in
 # their full TMDL form: `annotation X = …`, `extendedProperty X = …`,
@@ -77,14 +81,24 @@ _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
 # stays DAX.
 _CHILD_OBJECT_RE = re.compile(
     rf"^(?:(?:annotation|extendedProperty)\s+(?:{_QUOTED_NAME}|[\w-]+)\s*="
-    r"|(?:changedProperty|formatStringDefinition|detailRowsDefinition)\s*=)"
+    r"|(?:changedProperty|formatStringDefinition|detailRowsDefinition)\s*=)",
+    _ANY_CASE,
 )
+# An `annotation X = …` line under a shared expression. An M step may itself be named
+# `Annotation` (`Annotation = …`), so the word must be followed by a name.
+_ANNOTATION_RE = re.compile(r"^annotation\s+[^\s=]", _ANY_CASE)
 # A line that is a lone word at property depth: a boolean property in its bare
 # shorthand form (`isHidden`, `isKey`, `isNullable`, `isAvailableInMdx`, … and
 # `keepUniqueRows`), meaning `<name>: true`, or a nameless/named child object header
 # (`kpi`, `variation X`). A DAX variable could be named the same, so these end the
 # body only at property depth with every bracket closed (see _consume_expression).
-_BARE_BOOLEAN_RE = re.compile(rf"^(?:is[A-Z]\w*|keepUniqueRows|kpi|variation\s+(?:{_QUOTED_NAME}|[\w-]+))$")
+# In another case than `isXxx` only TMDL's own names count: `is` and any letters would
+# also be a DAX variable such as `island`.
+_BARE_BOOLEAN_RE = re.compile(
+    r"^(?:is[A-Z]\w*|(?i:is(?:Hidden|Key|Nullable|Unique|AvailableInMdx|NameInferred|DataTypeInferred"
+    r"|DefaultLabel|DefaultImage|SimpleMeasure|Default|Active|Private)|keepUniqueRows|kpi"
+    rf"|variation\s+(?:{_QUOTED_NAME}|[\w-]+)))$"
+)
 
 
 def _unquote(name: str) -> str:
@@ -458,9 +472,7 @@ def parse_table_file(
                 while i < len(lines):
                     nxt = lines[i]
                     body = nxt.strip()
-                    if body and (
-                        _indent(nxt) == 0 or _PROPERTY_RE.match(body) or body.startswith("annotation ")
-                    ):
+                    if body and (_indent(nxt) == 0 or _PROPERTY_RE.match(body) or _ANNOTATION_RE.match(body)):
                         break
                     if body:
                         expr_parts.append(body)

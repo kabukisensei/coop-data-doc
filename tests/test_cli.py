@@ -1461,3 +1461,61 @@ def test_strict_scan_ignores_declarations_inside_a_nested_format_expression(tmp_
             (e["source_id"], e["target_id"]) for e in graph["edges"] if e["edge_type"] == "references"
         ]
         assert references == [("measure:model.control", "measure:model.actual")]
+
+
+def test_strict_scan_reads_declaration_keywords_in_any_case(tmp_path: Path):
+    # issue #160: TMDL keywords are case-insensitive; names and expression bodies keep
+    # their own case, so every spelling gives the same graph
+    def source(case) -> str:
+        k = case
+        return (
+            f"{k('table')} Sales\n"
+            f"\t{k('column')} Amount\n"
+            f"\t\t{k('dataType')}: int64\n"
+            f"\t\t{k('sourceColumn')}: [Amount]\n"
+            "\n"
+            f"\t{k('column')} Twice = Sales[Amount] * 2\n"
+            f"\t\t{k('isHidden')}\n"
+            "\n"
+            f"\t{k('measure')} Actual =\n"
+            "\t\t\tVAR Measure = SUM(Sales[Amount])\n"
+            "\t\t\tRETURN Measure\n"
+            f"\t\t{k('formatStringDefinition')} =\n"
+            '\t\t\t\t"#,##0"\n'
+            f"\t{k('measure')} 'Net Total' = [Actual] + 1\n"
+            f"\t\t{k('annotation')} Note = Kept\n"
+            "\n"
+            f"\t{k('partition')} Sales = {k('calculated')}\n"
+            f"\t\t{k('mode')}: {k('import')}\n"
+            f"\t\t{k('source')} =\n"
+            '\t\t\tROW("Amount", 1)\n'
+        )
+
+    def mixed(word: str) -> str:
+        return "".join(c.upper() if i % 2 == 0 else c.lower() for i, c in enumerate(word))
+
+    def graph_of(name: str, case) -> dict:
+        graph = _strict_scan_of_a_model(tmp_path / name, {"Sales.tmdl": source(case)})
+        # the hashes of the file's own text are the only thing that may differ
+        for node in graph["nodes"].values():
+            node["metadata"].pop("definition_hash", None)
+            node["metadata"].pop("definition_hashes", None)
+        return graph
+
+    canonical = graph_of("canonical", str)
+    nodes = canonical["nodes"]
+    assert set(nodes) == {
+        "semantic_model:model",
+        "pbi_table:model.sales",
+        "measure:model.actual",
+        "measure:model.net total",
+    }
+    assert (
+        nodes["measure:model.actual"]["metadata"]["dax"] == "VAR Measure = SUM(Sales[Amount])\nRETURN Measure"
+    )
+    assert nodes["measure:model.net total"]["display_name"] == "Net Total"
+    assert nodes["measure:model.net total"]["metadata"]["dax"] == "[Actual] + 1"
+    table = nodes["pbi_table:model.sales"]["metadata"]
+    assert table["hidden_columns"] == ["twice"] and table["storage_mode"] == "import"
+    assert graph_of("upper", str.upper) == canonical
+    assert graph_of("mixed", mixed) == canonical
