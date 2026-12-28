@@ -132,14 +132,67 @@ def test_bim_relationships_merged_with_flags():
             "to": "dim_customer.customer_id",
             "active": True,
             "bidirectional": True,
+            "from_cardinality": "many",
+            "to_cardinality": "one",
         },
         {
             "from": "fact_sales.order_id",
             "to": "dim_customer.customer_id",
             "active": False,
             "bidirectional": False,
+            "from_cardinality": "many",
+            "to_cardinality": "one",
         },
     ]
+
+
+def test_bim_relationship_cardinality(tmp_path: Path):
+    # issue #147: fromCardinality/toCardinality are kept (TOM defaults many/one)
+    path = tmp_path / "Card.bim"
+    path.write_text(
+        json.dumps(
+            {
+                "name": "Card",
+                "model": {
+                    "tables": [],
+                    "relationships": [
+                        {
+                            "name": "r1",
+                            "fromTable": "Fact",
+                            "fromColumn": "K",
+                            "toTable": "Dim",
+                            "toColumn": "K",
+                        },
+                        {
+                            "name": "r2",
+                            "fromTable": "Fact",
+                            "fromColumn": "B",
+                            "toTable": "Bridge",
+                            "toColumn": "B",
+                            "fromCardinality": "many",
+                            "toCardinality": "many",
+                        },
+                        {
+                            "name": "r3",
+                            "fromTable": "Fact",
+                            "fromColumn": "X",
+                            "toTable": "Ext",
+                            "toColumn": "X",
+                            "fromCardinality": "one",
+                        },
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    graph = LineageGraph()
+    parse_bim([entry_for(path)], graph)
+    cards = {
+        rel["to"]: (rel["from_cardinality"], rel["to_cardinality"])
+        for rel in graph.nodes["semantic_model:card"].metadata["relationships"]
+    }
+    assert cards == {"dim.k": ("many", "one"), "bridge.b": ("many", "many"), "ext.x": ("one", "one")}
 
 
 def test_bim_calculated_partition_lineage():
