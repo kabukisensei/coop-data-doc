@@ -2560,3 +2560,56 @@ def test_tmdl_keyword_case_does_not_cut_dax_short(tmp_path):
         "\t\tFORMATSTRING: 0\n",
     )
     assert dax == "VAR island = 1\nRETURN\nisland"
+
+
+def test_tmdl_measure_home_marker_does_not_depend_on_fragment_order(tmp_path):
+    # issue #161: a table split over two files is judged on all of its columns, so its page
+    # and the unused-columns list are the same whichever file sorts first
+    from coop_data_doc.graph.model import Edge, EdgeType, Node, NodeType
+    from coop_data_doc.render.markdown import render_markdown
+    from coop_data_doc.render.unused_fields import unused_fields
+
+    def columns(hidden: str) -> str:
+        return (
+            f"\tcolumn Amount\n\t\tdataType: int64\n{hidden}\t\tsourceColumn: [Amount]\n\n"
+            f"\tcolumn Count\n\t\tdataType: int64\n{hidden}\t\tsourceColumn: [Count]\n\n"
+            '\tpartition Sales = calculated\n\t\tsource = ROW("Amount",1,"Count",2)\n'
+        )
+
+    table = "table Sales\n"
+    measure = "\tmeasure Actual = SUM(Sales[Amount])\n"
+    visible, hidden = columns(""), columns("\t\tisHidden\n")
+    cases = {
+        "measure first": ([table + measure, table + visible], False),
+        "columns first": ([table + visible, table + measure], False),
+        "combined": ([table + measure + visible], False),
+        "hidden only": ([table + measure + hidden], True),
+        "hidden only, measure first": ([table + measure, table + hidden], True),
+        "hidden only, columns first": ([table + hidden, table + measure], True),
+    }
+    for name, (fragments, is_home) in cases.items():
+        base = tmp_path / name.replace(" ", "-").replace(",", "")
+        tables = base / "Model.SemanticModel" / "definition" / "tables"
+        tables.mkdir(parents=True)
+        for index, text in enumerate(fragments):
+            (tables / f"{index}.tmdl").write_text(text, encoding="utf-8")
+        config = Config(repos={"pbi": RepoConfig(path=str(base), include=["**/*.tmdl"])})
+        g = LineageGraph()
+        assert not parse_tmdl(crawl(config)[0].by_kind(FileKind.TMDL), g), name
+        sales = g.nodes["pbi_table:model.sales"]
+        assert [c.name for c in sales.columns] == ["amount", "count"], name
+        assert sales.metadata.get("measure_table", False) is is_home, name
+        assert g.nodes["measure:model.actual"].metadata["home_table"] == sales.id, name
+        references = {k[:2] for k in edge_keys(g) if k[2] == "references"}
+        assert references == {("measure:model.actual", sales.id)}, name
+
+        report = g.add_node(Node(id="report:dash", node_type=NodeType.REPORT, name="dash"))
+        model = g.nodes["semantic_model:model"]
+        g.add_edge(Edge(source_id=model.id, target_id=report.id, edge_type=EdgeType.FEEDS))
+        unused = unused_fields(g, model)
+        assert unused.tables == [], name
+        listed = [(t.id, column, hid) for t, column, hid in unused.columns]
+        assert listed == ([] if is_home else [(sales.id, "count", False)]), name
+        render_markdown(g, base / "docs", "Test")
+        (page,) = (base / "docs" / "pbi_table").glob("*.md")
+        assert ("Measure home table" in page.read_text(encoding="utf-8")) is is_home, name

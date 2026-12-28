@@ -369,17 +369,26 @@ def _attach_partition_source(
     _mark_partition_unresolved(table_node, "M source not traceable", source_file, warnings)
 
 
-def _mark_measure_table(table_node: Node | None, measure_count: int, hidden_cols: set[str]) -> None:
-    """Tag a table that hosts measures but has no visible data columns as a
+def _mark_measure_tables(graph: LineageGraph, model_name: str) -> None:
+    """Tag each table that hosts measures but has no visible data columns as a
     "measure home table" (issue #27) — the ``Ad Hoc Measures`` convention: a
     table that exists only to hold measures. A column-less table with measures,
-    or one whose only columns are hidden, qualifies."""
-    if (
-        table_node is not None
-        and measure_count >= 1
-        and not any(col.name not in hidden_cols for col in table_node.columns)
-    ):
-        table_node.metadata["measure_table"] = True
+    or one whose only columns are hidden, qualifies.
+
+    Runs once per model, after its last file: a table may be declared in parts
+    over several files, and only all of them together say whether a visible
+    column exists (issue #161)."""
+    model_key = normalize_identifier(model_name)
+    nodes = [node for node in graph.nodes.values() if node.schema_name == model_key]
+    homes = {node.metadata.get("home_table") for node in nodes if node.node_type is NodeType.MEASURE}
+    for table in nodes:
+        if table.node_type is not NodeType.PBI_TABLE:
+            continue
+        hidden = set(table.metadata.get("hidden_columns", []))
+        if table.id in homes and all(column.name in hidden for column in table.columns):
+            table.metadata["measure_table"] = True
+        else:
+            table.metadata.pop("measure_table", None)
 
 
 def parse_table_file(
@@ -400,8 +409,6 @@ def parse_table_file(
     table_child_indent: int | None = None
     table_child_space = ""  # that line's leading whitespace itself (tabs or spaces)
     pending_doc: list[str] = []  # accumulates `///` doc-comment lines
-    measure_count = 0  # measures under the current table (issue #27)
-    hidden_cols: set[str] = set()  # names of hidden columns under the current table
 
     def take_doc() -> str:
         """Cleaned description from the doc-comment lines above an object,
@@ -427,11 +434,6 @@ def parse_table_file(
         if indent == 0:
             table_match = _TABLE_RE.match(stripped)
             if table_match:
-                # finalize the measure-table marker for the PREVIOUS table before
-                # switching (files are usually one table, but be robust)
-                _mark_measure_table(table_node, measure_count, hidden_cols)
-                measure_count = 0
-                hidden_cols = set()
                 table_child_indent = None
                 name = _unquote(table_match.group(1))
                 table_desc = take_doc()
@@ -515,7 +517,6 @@ def parse_table_file(
             current_column = None
             measure_name = _unquote(measure_match.group(1))
             measure_desc = take_doc()
-            measure_count += 1  # this table hosts a measure (issue #27)
             i += 1
             # Consume the (possibly multi-line, possibly fenced) DAX body. The ``` fence
             # is a delimiter, never part of the DAX (capturing it splits the rendered code
@@ -581,7 +582,6 @@ def parse_table_file(
         if hidden_match and current_column is not None and not in_column_child:
             # no value is the bare shorthand `isHidden`, which means true
             if (hidden_match.group(1) or "true").strip().lower() == "true":
-                hidden_cols.add(current_column.name)  # a hidden data column (issue #27)
                 hidden = table_node.metadata.setdefault("hidden_columns", [])
                 if current_column.name not in hidden:
                     hidden.append(current_column.name)
@@ -709,7 +709,6 @@ def parse_table_file(
         # the adjacency between a `///` block and the object it documents
         pending_doc.clear()
         i += 1
-    _mark_measure_table(table_node, measure_count, hidden_cols)  # finalize the last table
     return warnings
 
 
@@ -905,6 +904,7 @@ def parse_tmdl(
                 text.encode("utf-8")
             ).hexdigest()
             warnings += parse_table_file(text, model_name, model_node.id, entry, graph)
+        _mark_measure_tables(graph, model_name)
         link_measures(graph, model_name)
         link_calculated_tables(graph, model_name)
     return warnings
