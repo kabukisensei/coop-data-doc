@@ -331,8 +331,9 @@ def test_version():
 
 
 def test_python_m_invocation_works():
-    # `python -m coop_data_doc` is the documented "command not found" fallback —
-    # it must run the same CLI without depending on the console script / PATH.
+    # `python -m coop_data_doc` is documented for a Python the package is installed
+    # into (plain pip or a dev venv, not pipx): it must run the same CLI as the
+    # console script, without needing that script on PATH.
     import subprocess
     import sys
 

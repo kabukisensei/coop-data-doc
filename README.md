@@ -109,10 +109,11 @@ You should see `coop-data-doc, version X.Y.Z` matching the latest release on PyP
 [Troubleshooting](#troubleshooting) to fix it permanently.
 
 **Before the PATH is fixed:** run the launcher by its full path. pipx puts it in its
-bin folder, `~/.local/bin/coop-data-doc` by default (Windows:
-`%USERPROFILE%\.local\bin\coop-data-doc.exe`); `python3 -m pipx environment --value PIPX_BIN_DIR`
+bin folder, so by default that is `~/.local/bin/coop-data-doc --version` (Windows, in
+PowerShell: `& "$env:USERPROFILE\.local\bin\coop-data-doc.exe" --version`, with the `&`
+and the quotes). `python3 -m pipx environment --value PIPX_BIN_DIR`
 (Windows: `python -m pipx environment --value PIPX_BIN_DIR`) prints the folder if yours
-differs — e.g. `~/.local/bin/coop-data-doc --version`. The module form
+differs. The module form
 `python3 -m coop_data_doc …` (Windows: `python -m coop_data_doc …`) works only when the
 tool is installed into that same Python (plain `pip install`, or a contributor's dev
 venv). A pipx install lives in its own environment, so the system Python cannot import it.
@@ -223,9 +224,15 @@ from.
 
 ```bash
 git init
+echo ".coop-data-doc-parse-cache.json" >> .gitignore
 git add -A
 git commit -m "Initial data docs"
 ```
+
+The `echo` line keeps the parse cache out of git: it is derivable, so never commit it (the
+tool does not edit your `.gitignore`). On Windows, type
+`Add-Content .gitignore ".coop-data-doc-parse-cache.json"` instead of that line; `>>` in
+Windows PowerShell can save the file in an encoding git does not read.
 
 > If this is your first-ever `git commit` on this machine, git may ask you to
 > introduce yourself first:
@@ -817,7 +824,7 @@ still required; portable fixtures do not assert Windows runtime acceptance.
 
 | Symptom | What it means / what to do |
 | --- | --- |
-| `command not found: coop-data-doc` (macOS) or `the term 'coop-data-doc' is not recognized…` (Windows) | The install location isn't on your PATH. Run `python3 -m pipx ensurepath` (Windows: `python -m pipx ensurepath`), then close and reopen the terminal. **Need it working right now?** Run the launcher by its full path from pipx's bin folder — `~/.local/bin/coop-data-doc <command>` by default (Windows: `%USERPROFILE%\.local\bin\coop-data-doc.exe <command>`; `python3 -m pipx environment --value PIPX_BIN_DIR` prints the folder). `python3 -m coop_data_doc <command>` works only if you installed with plain `pip` into that Python, not with pipx. |
+| `command not found: coop-data-doc` (macOS) or `the term 'coop-data-doc' is not recognized…` (Windows) | The install location isn't on your PATH. Run `python3 -m pipx ensurepath` (Windows: `python -m pipx ensurepath`), then close and reopen the terminal. **Need it working right now?** Run the launcher by its full path from pipx's bin folder — `~/.local/bin/coop-data-doc <command>` by default (Windows, in PowerShell: `& "$env:USERPROFILE\.local\bin\coop-data-doc.exe" <command>`). `python3 -m pipx environment --value PIPX_BIN_DIR` (Windows: `python -m pipx environment --value PIPX_BIN_DIR`) prints the folder if yours differs. `python3 -m coop_data_doc <command>` (Windows: `python -m coop_data_doc <command>`) works only if you installed with plain `pip` into that Python, not with pipx. |
 | `externally-managed-environment` during install (macOS) | Your Python is managed by Homebrew. Run `brew install pipx`, then `pipx ensurepath`, and retry. |
 | `pipx upgrade coop-data-doc` fails on Windows with `[WinError 32] … being used by another process` (a `PermissionError` or `OSError` naming `coop-data-doc.exe`) | Windows can't replace the tool's launcher while it's running. Close any terminal that has the tool running and run `pipx upgrade coop-data-doc` again from a **fresh** terminal (where the tool isn't running). `coop-data-doc upgrade` itself never hits this — it only checks PyPI and prints the command; it runs no upgrade subprocess of its own. |
 | `dependency conflicts … requires pyyaml==6.0.2, but you have 6.0.3` (or similar) | You installed into a shared system Python with plain `pip`, clashing with another tool. Fix: `pip uninstall -y coop-data-doc`, restore the other tool's pin (e.g. `pip install "pyyaml==6.0.2"`), then reinstall coop-data-doc with **pipx** (isolated): `pipx install coop-data-doc`. |
