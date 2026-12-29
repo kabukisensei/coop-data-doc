@@ -331,8 +331,9 @@ def test_version():
 
 
 def test_python_m_invocation_works():
-    # `python -m coop_data_doc` is the documented "command not found" fallback —
-    # it must run the same CLI without depending on the console script / PATH.
+    # `python -m coop_data_doc` is documented for a Python the package is installed
+    # into (plain pip or a dev venv, not pipx): it must run the same CLI as the
+    # console script, without needing that script on PATH.
     import subprocess
     import sys
 
@@ -1519,3 +1520,18 @@ def test_strict_scan_reads_declaration_keywords_in_any_case(tmp_path: Path):
     assert table["hidden_columns"] == ["twice"] and table["storage_mode"] == "import"
     assert graph_of("upper", str.upper) == canonical
     assert graph_of("mixed", mixed) == canonical
+
+
+def test_first_run_tour_says_to_ignore_the_parse_cache(tmp_path: Path, capsys):
+    # issue #65: nothing ignores the parse cache in the user's repo, so the tour
+    # that lists what to commit also says to keep the cache out of git
+    from coop_data_doc.cli import DEFAULT_CONFIG, _first_run_tour
+    from coop_data_doc.config import Config
+
+    config = Config.load(setup_workspace(tmp_path))
+    _first_run_tour(config, DEFAULT_CONFIG)
+    assert "Never commit:" not in capsys.readouterr().out  # no cache yet, no line
+    (tmp_path / ".coop-data-doc-parse-cache.json").write_text("{}\n", encoding="utf-8")
+    _first_run_tour(config, DEFAULT_CONFIG)
+    out = capsys.readouterr().out
+    assert "Never commit:         .coop-data-doc-parse-cache.json (add it to your .gitignore)" in out
