@@ -30,7 +30,11 @@ from coop_data_doc.parsers.dax import link_calculated_tables, link_measures
 from coop_data_doc.parsers.mcode import extract_source, extract_sources
 from coop_data_doc.parsers.sql_common import collect_source_tables, decode_text, parse_batch
 
-_TABLE_RE = re.compile(r"^table\s+(.+?)\s*$")
+# TMDL is read case-insensitively (Microsoft writes the canonical camelCase, a hand-written
+# file may not): every keyword pattern below takes this flag. Only the matching ignores
+# case; names and expression bodies are captured as written.
+_ANY_CASE = re.IGNORECASE
+_TABLE_RE = re.compile(r"^table\s+(.+?)\s*$", _ANY_CASE)
 # A quoted TMDL name escapes its own quote by doubling it (`'Bob''s total'`), so a
 # quoted name is any run of non-quote chars or doubled quotes between the outer quotes.
 _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
@@ -39,34 +43,34 @@ _QUOTED_NAME = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
 _BARE_NAME = r"[^'\"\s=]+"
 # A measure header. Group 2 (the `= <DAX>` tail) is None for a measure with no
 # expression (`measure 'Blank'`), which is valid TMDL: its DAX is empty.
-_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
+_MEASURE_RE = re.compile(rf"^measure\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$", _ANY_CASE)
 # A line that is only backticks: TMDL's multi-line expression delimiter
 # (``measure 'X' = ```` … ```` ``). The fence chars are NOT part of the DAX.
 _FENCE_RE = re.compile(r"^`{3,}$")
 # A column header. Group 2 (the `= <DAX>` tail) is present only for a CALCULATED column
 # (`column Name = <expression>`, analogous to a measure); plain columns leave it None.
-_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$")
+_COLUMN_RE = re.compile(rf"^column\s+({_QUOTED_NAME}|{_BARE_NAME})\s*(?:=\s*(.*))?$", _ANY_CASE)
 # A line that opens a measure/column object (`measure …` / `column …`, not the
 # hierarchy level's `column: X` property): one the header patterns above cannot
 # read must warn, never drop the object silently.
-_OBJECT_HEADER_RE = re.compile(r"^(measure|column)\s")
-_DATATYPE_RE = re.compile(r"^dataType\s*:\s*(\S+)")
+_OBJECT_HEADER_RE = re.compile(r"^(measure|column)\s", _ANY_CASE)
+_DATATYPE_RE = re.compile(r"^dataType\s*:\s*(\S+)", _ANY_CASE)
 # `isHidden: true` or the bare boolean shorthand `isHidden` (= true).
-_IS_HIDDEN_RE = re.compile(r"^isHidden(?:\s*:\s*(\S+)|\s*$)")
-_PARTITION_RE = re.compile(r"^partition\s+(.+?)\s*=\s*(\w+)\s*$")
-_SOURCE_RE = re.compile(r"^source\s*=\s*(.*)$")
-_MODE_RE = re.compile(r"^mode\s*:\s*(\w+)")
-_ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$")
-_EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$")
+_IS_HIDDEN_RE = re.compile(r"^isHidden(?:\s*:\s*(\S+)|\s*$)", _ANY_CASE)
+_PARTITION_RE = re.compile(r"^partition\s+(.+?)\s*=\s*(\w+)\s*$", _ANY_CASE)
+_SOURCE_RE = re.compile(r"^source\s*=\s*(.*)$", _ANY_CASE)
+_MODE_RE = re.compile(r"^mode\s*:\s*(\w+)", _ANY_CASE)
+_ENTITY_NAME_RE = re.compile(r"^entityName\s*:\s*(.+?)\s*$", _ANY_CASE)
+_EXPRESSION_SOURCE_RE = re.compile(r"^expressionSource\s*:\s*(.+?)\s*$", _ANY_CASE)
 # a shared-expression block in expressions.tmdl: `expression 'Name' = …`
-_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|{_BARE_NAME})\s*=\s*(.*)$")
-_RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)")
-_FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$")
-_TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$")
-_IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)")
-_CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)")
-_FROM_CARDINALITY_RE = re.compile(r"^fromCardinality\s*:\s*(\w+)")
-_TO_CARDINALITY_RE = re.compile(r"^toCardinality\s*:\s*(\w+)")
+_EXPRESSION_RE = re.compile(rf"^expression\s+({_QUOTED_NAME}|{_BARE_NAME})\s*=\s*(.*)$", _ANY_CASE)
+_RELATIONSHIP_RE = re.compile(r"^relationship\s+(\S+)", _ANY_CASE)
+_FROM_COLUMN_RE = re.compile(r"^fromColumn\s*:\s*(.+?)\s*$", _ANY_CASE)
+_TO_COLUMN_RE = re.compile(r"^toColumn\s*:\s*(.+?)\s*$", _ANY_CASE)
+_IS_ACTIVE_RE = re.compile(r"^isActive\s*:\s*(\S+)", _ANY_CASE)
+_CROSS_FILTER_RE = re.compile(r"^crossFilteringBehavior\s*:\s*(\S+)", _ANY_CASE)
+_FROM_CARDINALITY_RE = re.compile(r"^fromCardinality\s*:\s*(\w+)", _ANY_CASE)
+_TO_CARDINALITY_RE = re.compile(r"^toCardinality\s*:\s*(\w+)", _ANY_CASE)
 _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
 # Child-object lines of a measure/column that are not `name: value` properties, in
 # their full TMDL form: `annotation X = …`, `extendedProperty X = …`,
@@ -77,14 +81,24 @@ _PROPERTY_RE = re.compile(r"^[A-Za-z][\w]*\s*:")
 # stays DAX.
 _CHILD_OBJECT_RE = re.compile(
     rf"^(?:(?:annotation|extendedProperty)\s+(?:{_QUOTED_NAME}|[\w-]+)\s*="
-    r"|(?:changedProperty|formatStringDefinition|detailRowsDefinition)\s*=)"
+    r"|(?:changedProperty|formatStringDefinition|detailRowsDefinition)\s*=)",
+    _ANY_CASE,
 )
+# An `annotation X = …` line under a shared expression. An M step may itself be named
+# `Annotation` (`Annotation = …`), so the word must be followed by a name.
+_ANNOTATION_RE = re.compile(r"^annotation\s+[^\s=]", _ANY_CASE)
 # A line that is a lone word at property depth: a boolean property in its bare
 # shorthand form (`isHidden`, `isKey`, `isNullable`, `isAvailableInMdx`, … and
 # `keepUniqueRows`), meaning `<name>: true`, or a nameless/named child object header
 # (`kpi`, `variation X`). A DAX variable could be named the same, so these end the
 # body only at property depth with every bracket closed (see _consume_expression).
-_BARE_BOOLEAN_RE = re.compile(rf"^(?:is[A-Z]\w*|keepUniqueRows|kpi|variation\s+(?:{_QUOTED_NAME}|[\w-]+))$")
+# In another case than `isXxx` only TMDL's own names count: `is` and any letters would
+# also be a DAX variable such as `island`.
+_BARE_BOOLEAN_RE = re.compile(
+    r"^(?:is[A-Z]\w*|(?i:is(?:Hidden|Key|Nullable|Unique|AvailableInMdx|NameInferred|DataTypeInferred"
+    r"|DefaultLabel|DefaultImage|SimpleMeasure|Default|Active|Private)|keepUniqueRows|kpi"
+    rf"|variation\s+(?:{_QUOTED_NAME}|[\w-]+)))$"
+)
 
 
 def _unquote(name: str) -> str:
@@ -355,17 +369,26 @@ def _attach_partition_source(
     _mark_partition_unresolved(table_node, "M source not traceable", source_file, warnings)
 
 
-def _mark_measure_table(table_node: Node | None, measure_count: int, hidden_cols: set[str]) -> None:
-    """Tag a table that hosts measures but has no visible data columns as a
+def _mark_measure_tables(graph: LineageGraph, model_name: str) -> None:
+    """Tag each table that hosts measures but has no visible data columns as a
     "measure home table" (issue #27) — the ``Ad Hoc Measures`` convention: a
     table that exists only to hold measures. A column-less table with measures,
-    or one whose only columns are hidden, qualifies."""
-    if (
-        table_node is not None
-        and measure_count >= 1
-        and not any(col.name not in hidden_cols for col in table_node.columns)
-    ):
-        table_node.metadata["measure_table"] = True
+    or one whose only columns are hidden, qualifies.
+
+    Runs once per model, after its last file: a table may be declared in parts
+    over several files, and only all of them together say whether a visible
+    column exists (issue #161)."""
+    model_key = normalize_identifier(model_name)
+    nodes = [node for node in graph.nodes.values() if node.schema_name == model_key]
+    homes = {node.metadata.get("home_table") for node in nodes if node.node_type is NodeType.MEASURE}
+    for table in nodes:
+        if table.node_type is not NodeType.PBI_TABLE:
+            continue
+        hidden = set(table.metadata.get("hidden_columns", []))
+        if table.id in homes and all(column.name in hidden for column in table.columns):
+            table.metadata["measure_table"] = True
+        else:
+            table.metadata.pop("measure_table", None)
 
 
 def parse_table_file(
@@ -382,11 +405,10 @@ def parse_table_file(
     column_indent = 0  # indent of current_column's header line
     # indent of current_column's own property lines (its shallowest deeper line so far)
     column_prop_indent: int | None = None
-    # indent of the current table's direct children (its first indented line)
+    # indent of the current table's direct children (its shallowest indented line so far)
     table_child_indent: int | None = None
+    table_child_space = ""  # that line's leading whitespace itself (tabs or spaces)
     pending_doc: list[str] = []  # accumulates `///` doc-comment lines
-    measure_count = 0  # measures under the current table (issue #27)
-    hidden_cols: set[str] = set()  # names of hidden columns under the current table
 
     def take_doc() -> str:
         """Cleaned description from the doc-comment lines above an object,
@@ -412,11 +434,6 @@ def parse_table_file(
         if indent == 0:
             table_match = _TABLE_RE.match(stripped)
             if table_match:
-                # finalize the measure-table marker for the PREVIOUS table before
-                # switching (files are usually one table, but be robust)
-                _mark_measure_table(table_node, measure_count, hidden_cols)
-                measure_count = 0
-                hidden_cols = set()
                 table_child_indent = None
                 name = _unquote(table_match.group(1))
                 table_desc = take_doc()
@@ -457,9 +474,7 @@ def parse_table_file(
                 while i < len(lines):
                     nxt = lines[i]
                     body = nxt.strip()
-                    if body and (
-                        _indent(nxt) == 0 or _PROPERTY_RE.match(body) or body.startswith("annotation ")
-                    ):
+                    if body and (_indent(nxt) == 0 or _PROPERTY_RE.match(body) or _ANNOTATION_RE.match(body)):
                         break
                     if body:
                         expr_parts.append(body)
@@ -474,8 +489,14 @@ def parse_table_file(
         if table_node is None:
             i += 1
             continue
-        if table_child_indent is None and indent > 0:
+        if indent > 0 and (table_child_indent is None or indent < table_child_indent):
             table_child_indent = indent
+            table_child_space = raw[:indent]
+        # Only a table's direct child can be a measure/column/partition object. A deeper
+        # line is inside a body no branch below consumes (a `kpi` or
+        # `formatStringDefinition` expression, a `calculationItem`, an annotation value),
+        # where a line of DAX, a comment or text may start with any of those words.
+        is_table_child = table_child_indent is None or indent <= table_child_indent
 
         if current_column is not None:
             if indent <= column_indent:
@@ -491,12 +512,11 @@ def parse_table_file(
             current_column is not None and column_prop_indent is not None and indent > column_prop_indent
         )
 
-        measure_match = _MEASURE_RE.match(stripped)
+        measure_match = _MEASURE_RE.match(stripped) if is_table_child else None
         if measure_match:
             current_column = None
             measure_name = _unquote(measure_match.group(1))
             measure_desc = take_doc()
-            measure_count += 1  # this table hosts a measure (issue #27)
             i += 1
             # Consume the (possibly multi-line, possibly fenced) DAX body. The ``` fence
             # is a delimiter, never part of the DAX (capturing it splits the rendered code
@@ -530,7 +550,7 @@ def parse_table_file(
             )
             continue
 
-        column_match = _COLUMN_RE.match(stripped)
+        column_match = _COLUMN_RE.match(stripped) if is_table_child else None
         if column_match:
             name = normalize_identifier(_unquote(column_match.group(1)))
             expr = column_match.group(2)  # None => plain column; else a CALCULATED column
@@ -562,7 +582,6 @@ def parse_table_file(
         if hidden_match and current_column is not None and not in_column_child:
             # no value is the bare shorthand `isHidden`, which means true
             if (hidden_match.group(1) or "true").strip().lower() == "true":
-                hidden_cols.add(current_column.name)  # a hidden data column (issue #27)
                 hidden = table_node.metadata.setdefault("hidden_columns", [])
                 if current_column.name not in hidden:
                     hidden.append(current_column.name)
@@ -570,7 +589,7 @@ def parse_table_file(
             i += 1
             continue
 
-        partition_match = _PARTITION_RE.match(stripped)
+        partition_match = _PARTITION_RE.match(stripped) if is_table_child else None
         if partition_match:
             current_column = None
             partition_type = partition_match.group(2).lower()
@@ -652,16 +671,11 @@ def parse_table_file(
             pending_doc.clear()
             continue
 
-        # Safety net: an unrecognized `column …` header must not let its following
-        # property lines (e.g. `dataType:`) bleed into the PREVIOUS column (issue #8).
-        if stripped.startswith("column"):
-            current_column = None
+        # An unrecognized `column …` header needs no reset of current_column (issue #8):
+        # as a table child it already ended the previous column's block above.
         header_match = _OBJECT_HEADER_RE.match(stripped)
-        # Only a table's direct child can be a measure/column object. A deeper line is
-        # inside a body no branch above consumed (a `kpi` or `formatStringDefinition`
-        # expression, a `calculationItem`), where a DAX line may start with either
-        # word; `column : Year` is a hierarchy level's property.
-        if header_match and indent == table_child_indent and not _PROPERTY_RE.match(stripped):
+        # `column : Year` is a hierarchy level's property
+        if header_match and is_table_child and not _PROPERTY_RE.match(stripped):
             # a measure/column header no pattern above could read: the object is
             # missing from the docs, so say so (never silently healthy)
             warnings.append(
@@ -674,11 +688,27 @@ def parse_table_file(
                     category="tmdl_parse",
                 )
             )
+        elif (
+            not is_table_child
+            and not raw.startswith(table_child_space)
+            and any(regex.match(stripped) for regex in (_MEASURE_RE, _COLUMN_RE, _PARTITION_RE))
+        ):
+            # tabs mixed with spaces: a declaration that is neither level with the
+            # table's members nor provably inside one is reported, never guessed
+            warnings.append(
+                ParseWarning(
+                    file=entry.path,
+                    message=(
+                        f"line {i + 1}: indented with different whitespace than the other members "
+                        f"of {table_node.name}, object skipped: {stripped[:120]}"
+                    ),
+                    category="tmdl_parse",
+                )
+            )
         # any other line (property, hierarchy, level, relationship…) breaks
         # the adjacency between a `///` block and the object it documents
         pending_doc.clear()
         i += 1
-    _mark_measure_table(table_node, measure_count, hidden_cols)  # finalize the last table
     return warnings
 
 
@@ -874,6 +904,7 @@ def parse_tmdl(
                 text.encode("utf-8")
             ).hexdigest()
             warnings += parse_table_file(text, model_name, model_node.id, entry, graph)
+        _mark_measure_tables(graph, model_name)
         link_measures(graph, model_name)
         link_calculated_tables(graph, model_name)
     return warnings
