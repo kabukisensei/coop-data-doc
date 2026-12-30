@@ -2216,9 +2216,11 @@ def _lineage_view_out_dir(config: Config, out_dir_str: str | None) -> Path:
     from coop_data_doc.config import output_dirs_conflict
     from coop_data_doc.render.lineage_view import is_lineage_view_page
 
-    out_dir = (
-        (Path.cwd() / out_dir_str).resolve() if out_dir_str else config.output_dir().parent / "lineage-view"
-    )
+    # resolved either way: a `lineage-view` that is a link into a source or
+    # output folder is checked, and written, where it really is
+    default = config.output_dir().parent / "lineage-view"
+    out_dir = (Path.cwd() / out_dir_str if out_dir_str else default).resolve()
+    link = "" if out_dir_str or out_dir == default else f" (the default folder {default} is a link to it)"
     taken = [(f"source folder '{key}'", config.repo_root(key)) for key in sorted(config.repos)]
     taken += [
         ("docs folder (output.dir)", config.output_dir()),
@@ -2227,7 +2229,7 @@ def _lineage_view_out_dir(config: Config, out_dir_str: str | None) -> Path:
     for what, folder in taken:
         if output_dirs_conflict(out_dir, folder):
             raise click.ClickException(
-                f"--out {out_dir} overlaps the {what} {folder}. Give a folder of its own with --out, "
+                f"--out {out_dir}{link} overlaps the {what} {folder}. Give a folder of its own with --out, "
                 "outside the source folders and both output folders."
             )
     if out_dir.exists() and not out_dir.is_dir():

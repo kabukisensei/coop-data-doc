@@ -12,9 +12,10 @@ Nothing here adds a link: an object the docs could not fully trace is flagged
 and listed with the reason, because a graph that hid those would read as "safe
 to change" (hard rule 4).
 
-Given an :class:`Impact` (objects being edited and what is downstream of
-them), the same page marks both and opens by saying how many of the affected
-objects are not fully traced.
+Given an :class:`Impact` (objects being edited or removed and what is
+downstream of them), the same page marks the edited and the affected ones and
+opens by saying how many are affected and how many of those are not fully
+traced.
 
 Pure: returns data and writes files, never prints.
 """
@@ -88,6 +89,9 @@ _NOT_TRACED = "NOT FULLY TRACED"
 # the marks an edit puts on a card: a sign before the name, a word after its kind
 _EDITED = ("\u270e ", "EDITED")
 _AFFECTED = ("\u26a0 ", "AFFECTED")
+# how many removed objects the page names where it opens; the list under the
+# graph names every one
+_GONE_NAMED = 10
 
 
 @dataclass(frozen=True)
@@ -96,10 +100,12 @@ class Impact:
 
     # the objects being edited that the graph holds
     changed: tuple[str, ...] = ()
-    # everything downstream of them; an edited object is never counted here
+    # everything downstream of them, and what a baseline graph has downstream
+    # of an object in `gone`; an edited object is never counted here
     affected: tuple[str, ...] = ()
     # ids a baseline graph named (an edited object or one downstream of it) that
-    # the graph no longer holds: named on the page, never drawn
+    # the graph no longer holds: named on the page, never drawn. With no edited
+    # object left, `affected` is what these fed
     gone: tuple[str, ...] = ()
 
 
@@ -130,8 +136,10 @@ def untraced_reasons(
     end is not an object in the docs, or by an error or warning diagnostic on
     its source file (``issues`` in the shape of ``diagnostics.json``; a
     diagnostic's ``file`` is a source file or, for an unresolved reference, a
-    node id). A diagnostic on a file that defines several objects flags each of
-    them: which one it means is not recorded, and guessing would hide the rest.
+    node id, with ``#<source>`` after it for one source of a model table loaded
+    from several). A diagnostic on a file that defines several objects flags
+    each of them: which one it means is not recorded, and guessing would hide
+    the rest.
     """
     reasons: dict[str, list[str]] = {}
 
@@ -174,6 +182,12 @@ def untraced_reasons(
     ):
         targets = [file] if file in graph.nodes else by_file.get(file, [])
         if not targets:
+            # the linker's key for one source of several: "<node id>#<schema.object>"
+            # (linker/resolver.py). The id is what stands before a "#"; a name may
+            # hold one itself, so every cut is tried, not only the first
+            cuts = (file[:at] for at, char in enumerate(file) if char == "#")
+            targets = [node_id for node_id in cuts if node_id in graph.nodes]
+        if not targets:
             unattached.append({"severity": severity, "category": category, "file": file, "message": message})
         for node_id in targets:
             add(node_id, f"{category}: {message}")
@@ -195,6 +209,21 @@ def _default_focus(graph: LineageGraph, order: list[str], degree: dict[str, int]
     gold = [nid for nid in order if graph.nodes[nid].node_type is NodeType.GOLD_TABLE]
     pool = gold or order
     return max(pool, key=lambda nid: degree.get(nid, 0)) if pool else None
+
+
+def _impact_focus(
+    order: list[str], links: list[tuple[str, str]], changed: set[str], affected: set[str]
+) -> str | None:
+    """The object an impact view opens on: the first edited one, with its
+    downstream drawn. With none (what was edited is no longer in the docs), the
+    first affected object that no other affected object feeds, which is what
+    the removed object fed; ``None`` when nothing is marked."""
+    fed = {down for up, down in links if up in affected and up != down}
+    for pool in (changed, affected - fed, affected):
+        focus = next((nid for nid in order if nid in pool), None)
+        if focus is not None:
+            return focus
+    return None
 
 
 def view_data(
@@ -278,8 +307,7 @@ def view_data(
         "layers": [{"id": value, "label": _LAYER_LABEL.get(value, _kind_words(value))} for value in types],
         "nodes": nodes,
         "edges": [{"from": up, "to": down} for up, down in links],
-        # an impact view opens on the first edited object, with its downstream drawn
-        "defaultFocus": next((nid for nid in order if nid in changed), None)
+        "defaultFocus": _impact_focus(order, links, changed, affected)
         or _default_focus(graph, order, degree),
         # "model", not "portfolio": the screen then shows every object it is given
         "scope": "model",
@@ -311,16 +339,52 @@ def _plural(count: int, one: str, many: str) -> str:
 
 def _impact_lines(impact: dict) -> list[str]:
     """What an edit affects, and how far that answer can be trusted."""
-    changed, affected = len(impact["changed"]), len(impact["affected"])
+    changed, affected, gone = len(impact["changed"]), len(impact["affected"]), len(impact["gone"])
+    edited_mark, affected_mark = _EDITED[0].strip(), _AFFECTED[0].strip()
     lines = []
-    if changed:
+    # Consumers of an object the docs no longer hold are affected with no card
+    # left to mark as edited: the count must never wait for an edited object.
+    opening = f"{_plural(affected, 'object is', 'objects are')} affected (marked {affected_mark})"
+    if affected and changed and gone:
+        lines.append(
+            f"{opening}: {'it takes' if affected == 1 else 'they take'} data from "
+            f"{_plural(changed, 'edited object', 'edited objects')} (marked {edited_mark}, not counted) "
+            "or, in the baseline, from what is no longer in the docs."
+        )
+    elif affected and not changed:
+        if gone:
+            opening += (
+                f": the baseline shows {'it' if affected == 1 else 'them'} taking data, directly or "
+                "through other objects, from what is no longer in the docs"
+            )
+        lines.append(f"{opening}. No object that is still in the docs is marked as edited.")
+    elif changed:
         lines.append(
             f"Editing {_plural(changed, 'object', 'objects')} affects "
             f"{_plural(affected, 'object', 'objects')} downstream. Edited objects are marked "
-            f"{_EDITED[0].strip()} and are not counted; affected ones are marked {_AFFECTED[0].strip()}."
+            f"{edited_mark} and are not counted; affected ones are marked {affected_mark}."
         )
     else:
         lines.append("No object in the docs is marked as edited, so none is marked as affected.")
+    if gone:
+        named = ", ".join(f"<code>{_esc(nid)}</code>" for nid in impact["gone"][:_GONE_NAMED])
+        more = (
+            f" and <b>{gone - _GONE_NAMED}</b> more (all are listed under the graph)."
+            if gone > _GONE_NAMED
+            else " (listed under the graph)."
+        )
+        lines.append(
+            f"{_plural(gone, 'object', 'objects')} the baseline named "
+            f"{'is' if gone == 1 else 'are'} no longer in the docs: {named}{more}"
+        )
+    # what an untraced object could depend on with no link to show it
+    cause = (
+        "what is edited or no longer in the docs"
+        if changed and gone
+        else "what is no longer in the docs"
+        if gone
+        else "what is edited"
+    )
     if impact["untraced_affected"]:
         count = len(impact["untraced_affected"])
         lines.append(
@@ -340,12 +404,7 @@ def _impact_lines(impact: dict) -> list[str]:
         count = len(impact["untraced_other"])
         lines.append(
             f"{_plural(count, 'other object is', 'other objects are')} not fully traced and could "
-            "depend on what is edited without a link in the graph (listed under the graph)."
-        )
-    if impact["gone"]:
-        lines.append(
-            f"{_plural(len(impact['gone']), 'object', 'objects')} the baseline named "
-            f"{'is' if len(impact['gone']) == 1 else 'are'} no longer in the docs (listed under the graph)."
+            f"depend on {cause} without a link in the graph (listed under the graph)."
         )
     return lines
 
@@ -431,12 +490,23 @@ def _lists(data: dict) -> str:
             )
         )
     if impact["affected"]:
+        # the same two causes the page opens with: an edit, a removed object
+        causes = []
+        if impact["changed"] or not impact["gone"]:
+            causes.append(
+                "Everything the graph says takes its data, directly or through other objects, from an "
+                "edited object."
+            )
+        if impact["gone"]:
+            causes.append(
+                f"{'And everything' if causes else 'Everything'} the baseline graph says took its data, "
+                "directly or through other objects, from an object that is no longer in the docs."
+            )
         parts.append(
             _object_list(
                 "lv-affected",
                 "Affected downstream",
-                "Everything the graph says takes its data, directly or through other objects, from an "
-                "edited object. Type AFFECTED in the search box to list them beside the graph.",
+                " ".join(causes) + " Type AFFECTED in the search box to list them beside the graph.",
                 impact["affected"],
                 by_id,
                 untraced,

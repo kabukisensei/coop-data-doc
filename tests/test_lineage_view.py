@@ -601,3 +601,299 @@ def test_lineage_view_needs_a_built_graph(tmp_path: Path):
     result = run(["lineage-view", "--changed", FACT], tmp_path)
     assert result.exit_code == 1
     assert "run `coop-data-doc build` first" in result.output
+
+
+# -- a removed object: its consumers are affected with nothing left to mark as edited --
+
+GONE = "bronze_table:raw.deleted_feed"
+GONE_FILE = "tables/raw.deleted_feed.sql"
+
+
+def baseline_with_a_removed_feed(ws: Path, reader: str = FACT) -> Path:
+    """A baseline graph equal to the built one plus one upstream object, since
+    removed, that ``reader`` reads."""
+    old = json.loads((ws / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    old["nodes"][GONE] = {
+        "id": GONE,
+        "node_type": "bronze_table",
+        "name": "deleted_feed",
+        "schema_name": "raw",
+        "source_file": GONE_FILE,
+    }
+    old["edges"].append({"source_id": reader, "target_id": GONE, "edge_type": "reads"})
+    path = ws / "baseline.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    return path
+
+
+def banner_lines(page: Path) -> list[str]:
+    return re.findall(r"<p>(.*?)</p>", impact_banner(page))
+
+
+@pytest.mark.parametrize("by_file", [False, True], ids=["baseline", "baseline-and-files"])
+def test_a_removed_upstream_object_still_has_its_consumers_counted(tmp_path: Path, by_file: bool):
+    ws = built_workspace(tmp_path)
+    baseline = baseline_with_a_removed_feed(ws)
+    args = ["lineage-view", "--baseline", str(baseline), "--out", "view"]
+    # --files naming a file only the baseline has is the same removal
+    result = run(args + (["--files", GONE_FILE] if by_file else []), ws)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output)
+    consumers = sorted(walk_downstream(ws / "data-docs" / "graph.json", FACT) | {FACT})
+    assert len(consumers) == 18
+    assert (summary["changed"], summary["gone"], summary["affected"]) == ([], [GONE], consumers)
+
+    page = ws / "view" / "index.html"
+    lines = banner_lines(page)
+    # the page opens with the count, and says where it comes from
+    assert lines[0].startswith("<b>18</b> objects are affected (marked ⚠)")
+    assert "from what is no longer in the docs" in lines[0]
+    assert "none is marked" not in impact_banner(page).lower()
+    assert f"<b>1</b> object the baseline named is no longer in the docs: <code>{GONE}</code>" in lines[1]
+    # the not-traced numbers are still there
+    assert "None of the affected objects is marked not fully traced." in lines
+    assert any(line.startswith("<b>5</b> other objects are not fully traced") for line in lines)
+    assert not any("what is edited" in line for line in lines)  # nothing is edited here
+    assert "does not prove" in lines[-1]
+
+    data = page_data(page)
+    assert data["impact"]["affected"] == consumers and data["impact"]["changed"] == []
+    # every affected card carries the mark, and no other card does
+    for node in data["nodes"]:
+        marked = node["id"] in consumers
+        assert ("AFFECTED" in node["sub"].split(" | ")) == marked, node["id"]
+        assert node["label"].startswith("⚠ ") == marked, node["id"]
+        assert "EDITED" not in node["sub"].split(" | "), node["id"]
+    # the screen opens on what the removed object fed, not where a plain page opens
+    assert data["defaultFocus"] == FACT
+    text = page.read_text(encoding="utf-8")
+    assert 'id="lv-edited"' not in text
+    affected = text.split('id="lv-affected"', 1)[1].split("</details>", 1)[0]
+    assert "Affected downstream (18)" in affected and f'data-lv-focus="{FACT}"' in affected
+    assert "an edited object" not in affected
+    assert "an object that is no longer in the docs" in affected
+    gone = text.split('id="lv-gone"', 1)[1].split("</details>", 1)[0]
+    assert "No longer in the docs (1)" in gone and f"<code>{GONE}</code>" in gone
+    assert GONE not in {n["id"] for n in data["nodes"]}
+
+
+def test_one_object_edited_and_one_removed_are_both_in_the_opening_count(tmp_path: Path):
+    ws = built_workspace(tmp_path)
+    graph_json = ws / "data-docs" / "graph.json"
+    edited = "pbi_table:sales.ext_unresolved"
+    events = "silver_table:silver.events"
+    baseline = baseline_with_a_removed_feed(ws, reader=events)
+    result = run(["lineage-view", "--changed", edited, "--baseline", str(baseline), "--out", "view"], ws)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output)
+    from_edit = walk_downstream(graph_json, edited)
+    from_removal = walk_downstream(graph_json, events) | {events}
+    assert from_edit and from_removal and not from_edit & from_removal
+    assert (summary["changed"], summary["gone"]) == ([edited], [GONE])
+    assert summary["affected"] == sorted(from_edit | from_removal)
+
+    page = ws / "view" / "index.html"
+    lines = banner_lines(page)
+    total = len(from_edit | from_removal)
+    # one count for both causes: the edit alone does not affect all of them
+    assert lines[0].startswith(f"<b>{total}</b> objects are affected (marked ⚠)")
+    assert "<b>1</b> edited object (marked ✎, not counted)" in lines[0]
+    assert "from what is no longer in the docs" in lines[0]
+    assert "Editing <b>1</b> object affects" not in lines[0]
+    assert f"<b>1</b> object the baseline named is no longer in the docs: <code>{GONE}</code>" in lines[1]
+    # all three not-traced numbers
+    assert any(line.startswith("<b>1</b> of the affected objects is not fully traced") for line in lines)
+    assert any(line.startswith("<b>1</b> edited object is not fully traced") for line in lines)
+    others = len(summary["untraced"]["other"])
+    assert others == 3
+    assert any(
+        line.startswith(f"<b>{others}</b> other objects are not fully traced")
+        and "what is edited or no longer in the docs" in line
+        for line in lines
+    )
+    data = page_data(page)
+    subs = {n["id"]: n["sub"].split(" | ") for n in data["nodes"]}
+    assert "EDITED" in subs[edited] and "AFFECTED" not in subs[edited]
+    assert all("AFFECTED" in subs[nid] for nid in from_edit | from_removal)
+    assert data["defaultFocus"] == edited  # an edited object is still where the screen opens
+    text = page.read_text(encoding="utf-8")
+    affected = text.split('id="lv-affected"', 1)[1].split("</details>", 1)[0]
+    assert "from an edited object" in affected and "an object that is no longer in the docs" in affected
+    assert f"<code>{GONE}</code>" in text.split('id="lv-gone"', 1)[1].split("</details>", 1)[0]
+
+
+def test_a_removed_object_nothing_reads_leaves_none_affected_and_is_named(tmp_path: Path):
+    ws = built_workspace(tmp_path)
+    old = json.loads((ws / "data-docs" / "graph.json").read_text(encoding="utf-8"))
+    old["nodes"][GONE] = {
+        "id": GONE,
+        "node_type": "bronze_table",
+        "name": "deleted_feed",
+        "schema_name": "raw",
+    }
+    (ws / "baseline.json").write_text(json.dumps(old), encoding="utf-8")
+    result = run(["lineage-view", "--baseline", "baseline.json", "--out", "view"], ws)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output)
+    assert (summary["changed"], summary["affected"], summary["gone"]) == ([], [], [GONE])
+    lines = banner_lines(ws / "view" / "index.html")
+    assert lines[0] == "No object in the docs is marked as edited, so none is marked as affected."
+    assert f"<b>1</b> object the baseline named is no longer in the docs: <code>{GONE}</code>" in lines[1]
+
+
+def test_pages_without_a_removed_object_say_what_they_said(tmp_path: Path):
+    ws = built_workspace(tmp_path)
+    graph_json = ws / "data-docs" / "graph.json"
+    # no edit asked for: the plain screen
+    assert run(["lineage-view", "--out", "plain"], ws).exit_code == 0
+    text = (ws / "plain" / "index.html").read_text(encoding="utf-8")
+    assert 'class="lv-banner lv-impact"' not in text
+    plain = re.findall(r"<p>(.*?)</p>", text.split('<div class="lv-banner">', 1)[1].split("</div>", 1)[0])
+    links = len(page_data(ws / "plain" / "index.html")["edges"])
+    assert plain == [
+        f"<b>41</b> objects, <b>{links}</b> links. Click an object to see what feeds it and what depends on it.",
+        (
+            '<b>5</b> objects are not fully traced (marked <span class="lv-q">?</span>, listed under the graph): '
+            "links to or from them may be missing."
+        ),
+        (
+            "The graph holds the links found in the documented files. "
+            "An empty list does not prove that nothing depends on an object."
+        ),
+    ]
+    assert not any(n["label"].startswith(("⚠", "✎")) for n in page_data(ws / "plain" / "index.html")["nodes"])
+    # a baseline the build does not differ from: nothing edited, nothing affected
+    result = run(["lineage-view", "--baseline", str(graph_json), "--out", "same"], ws)
+    summary = json.loads(result.output)
+    assert (summary["changed"], summary["affected"], summary["gone"]) == ([], [], [])
+    lines = banner_lines(ws / "same" / "index.html")
+    assert lines[0] == "No object in the docs is marked as edited, so none is marked as affected."
+    assert not any("no longer in the docs" in line for line in lines)
+    assert (
+        page_data(ws / "same" / "index.html")["defaultFocus"]
+        == page_data(ws / "plain" / "index.html")["defaultFocus"]
+    )
+    # an edit with nothing removed keeps its sentence
+    assert run(["lineage-view", "--changed", FACT, "--out", "edit"], ws).exit_code == 0
+    lines = banner_lines(ws / "edit" / "index.html")
+    assert lines[0] == (
+        "Editing <b>1</b> object affects <b>17</b> objects downstream. Edited objects are marked "
+        "✎ and are not counted; affected ones are marked ⚠."
+    )
+    edit = (ws / "edit" / "index.html").read_text(encoding="utf-8")
+    assert (
+        "<p>Everything the graph says takes its data, directly or through other objects, from an "
+        "edited object. Type AFFECTED in the search box to list them beside the graph.</p>"
+    ) in edit
+
+
+def test_with_nothing_edited_the_screen_opens_on_what_the_removed_object_fed():
+    hub = make_node(NodeType.GOLD_TABLE, "dbo", "hub")
+    hub_views = [make_node(NodeType.VIEW, "dbo", f"hub_v{n}") for n in range(3)]
+    fed = make_node(NodeType.VIEW, "dbo", "fed")
+    proc = make_node(NodeType.STORED_PROC, "dbo", "usp_from_fed")
+    out = make_node(NodeType.GOLD_TABLE, "dbo", "a_result")
+    graph = LineageGraph()
+    for node in (hub, *hub_views, fed, proc, out):
+        graph.add_node(node)
+    for view in hub_views:
+        graph.add_edge(Edge(source_id=view.id, target_id=hub.id, edge_type=EdgeType.READS))
+    graph.add_edge(Edge(source_id=proc.id, target_id=fed.id, edge_type=EdgeType.READS))
+    graph.add_edge(Edge(source_id=proc.id, target_id=out.id, edge_type=EdgeType.WRITES))
+    assert view_data(graph)["defaultFocus"] == hub.id  # a plain page opens on the best-connected gold table
+    impact = lineage_view.Impact(
+        affected=tuple(sorted((fed.id, proc.id, out.id))), gone=("bronze_table:raw.x",)
+    )
+    data = view_data(graph, impact=impact)
+    # the affected object no other affected object feeds, though the procedure
+    # and the gold table come before it in the screen's column order
+    assert [n["id"] for n in data["nodes"]].index(proc.id) < [n["id"] for n in data["nodes"]].index(fed.id)
+    assert data["defaultFocus"] == fed.id
+    # affected objects that only feed each other: the first of them
+    graph.add_edge(Edge(source_id=fed.id, target_id=out.id, edge_type=EdgeType.READS))
+    assert view_data(graph, impact=impact)["defaultFocus"] == proc.id
+
+
+def test_the_banner_names_at_most_ten_removed_objects_and_counts_the_rest(tmp_path: Path):
+    view = make_node(NodeType.VIEW, "dbo", "v")
+    graph = LineageGraph(nodes={view.id: view})
+    gone = tuple(f"bronze_table:raw.t{n:02d}" for n in range(12))
+    write_lineage_view(tmp_path, graph, "P", impact=lineage_view.Impact(affected=(view.id,), gone=gone))
+    lines = banner_lines(tmp_path / "index.html")
+    assert lines[0].startswith("<b>1</b> object is affected (marked ⚠)")
+    assert "<b>12</b> objects the baseline named are no longer in the docs: " in lines[1]
+    assert [nid in lines[1] for nid in gone] == [True] * 10 + [False] * 2
+    assert "and <b>2</b> more (all are listed under the graph)" in lines[1]
+    listed = (tmp_path / "index.html").read_text(encoding="utf-8").split('id="lv-gone"', 1)[1]
+    assert all(f"<code>{nid}</code>" in listed.split("</details>", 1)[0] for nid in gone)
+
+
+# -- a diagnostic on one source of a model table loaded from several -----------
+
+
+def test_a_diagnostic_on_one_source_of_a_model_table_attaches_to_the_table(tmp_path: Path):
+    from coop_data_doc.diagnostics import Diagnostics
+
+    table = make_node(NodeType.PBI_TABLE, "sales", "orders", source_file="model/tables/orders.tmdl")
+    odd = make_node(NodeType.PBI_TABLE, "sales", "orders #2", source_file="model/tables/orders2.tmdl")
+    graph = LineageGraph(nodes={table.id: table, odd.id: odd})
+    # the linker names an unmatched source of a several-source table
+    # "<node id>#<schema.object>" (linker/resolver.py), and so does diagnostics.json
+    keys = [f"{table.id}#dbo.orders_2024", f"{odd.id}#dbo.orders_2025", "pbi_table:sales.missing#dbo.x"]
+    issues = Diagnostics(unresolved=keys).to_json()["issues"]
+    assert [issue["file"] for issue in issues] == sorted(keys)
+    data = write_lineage_view(tmp_path, graph, "P", issues=issues)
+    assert data["untraced"] == [
+        {
+            "id": table.id,
+            "why": [f"unresolved_reference: {keys[0]} could not be matched to a SQL object"],
+        },
+        # a "#" inside the table's own name is not taken for the start of the suffix
+        {
+            "id": odd.id,
+            "why": [f"unresolved_reference: {keys[1]} could not be matched to a SQL object"],
+        },
+    ]
+    # a key whose table the docs do not hold still names no object, and stays listed
+    assert [row["file"] for row in data["unattached"]] == [keys[2]]
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "Diagnostics that name no single object (1)" in page
+    assert "<b>2</b> objects are not fully traced" in page
+
+
+# -- the default folder is checked where it really is --------------------------
+
+
+@pytest.mark.parametrize("target", ["sql-repo", "sql-repo/views", "data-docs", "site"])
+def test_a_default_folder_that_is_a_link_into_a_source_or_output_folder_is_refused(
+    tmp_path: Path, target: str
+):
+    ws = built_workspace(tmp_path)
+    (ws / "site").mkdir(exist_ok=True)
+    before = tree_bytes(ws / target)
+    try:
+        (ws / "lineage-view").symlink_to(ws / target, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlink capability is unavailable")
+    result = run(["lineage-view", "--changed", FACT], ws)
+    assert result.exit_code == 1, result.output
+    assert "overlaps" in result.output
+    # the message says why a folder nobody passed is refused
+    assert f"the default folder {ws.resolve() / 'lineage-view'} is a link to it" in result.output.replace(
+        "\n", ""
+    )
+    assert tree_bytes(ws / target) == before  # nothing was written through the link
+
+
+def test_a_default_folder_that_is_a_link_to_a_folder_of_its_own_is_written_there(tmp_path: Path):
+    ws = built_workspace(tmp_path)
+    real = tmp_path / "elsewhere-view"
+    real.mkdir()
+    try:
+        (ws / "lineage-view").symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlink capability is unavailable")
+    result = run(["lineage-view", "--changed", FACT], ws)
+    assert result.exit_code == 0, result.output
+    assert Path(json.loads(result.output)["path"]) == (real / "index.html").resolve()
+    assert (real / "index.html").is_file()

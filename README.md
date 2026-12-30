@@ -242,7 +242,10 @@ untraced objects could depend on your edit without a link to show it: read those
 deciding a change is safe. Name the object by id or by name; a name that fits several
 objects lists them and writes nothing. Name several objects to mark several edits, or use
 `--files tables/dbo.fact_sales.sql` to mark what a file defines, or `--baseline
-old-graph.json` / `--git main` to mark what differs from an earlier build.
+old-graph.json` / `--git main` to mark what differs from an earlier build. An object the
+earlier build had and this one does not (dropped or renamed) has no card to mark, so the
+page names it where it opens and counts everything that took its data from it as
+affected.
 
 **Step 5 (recommended) — commit everything.** One command at a time:
 
