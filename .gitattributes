@@ -1,0 +1,4 @@
+# The vendored lineage screen is checked out with LF on every OS: the script
+# stays the upstream file byte for byte, and a site built on Windows is the
+# same bytes as one built on Linux.
+src/coop_data_doc/templates/assets/lineage/* text eol=lf

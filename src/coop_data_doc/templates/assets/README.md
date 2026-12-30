@@ -7,9 +7,18 @@ provided locally.
 | File | Version | Source | License |
 | --- | --- | --- | --- |
 | `iframe-worker-shim.js` | 1.0.4 | https://unpkg.com/iframe-worker@1.0.4/shim/index.js | MIT |
+| `lineage/lineage_widget.js` | commit d698606 | https://github.com/djrien-ai/pbi-doc-generator (`lineage_widget.js`, unchanged) | MIT |
+| `lineage/lineage_widget.css` | commit d698606 | https://github.com/djrien-ai/pbi-doc-generator (`portal.css`, cut down to the lineage screen's rules) | MIT |
 
 To update: download the new pinned version, update this table, and bump
 the package version.
+
+The lineage screen's licence and copyright notice is
+`lineage/LICENSE-pbi-doc-generator.txt`. It is copied next to the screen's
+files in every generated site and `lineage-view` folder, so keep it with
+them. `tests/test_lineage_assets.py` pins `lineage_widget.js` to the upstream
+bytes: when updating it, update the hash there too. `.gitattributes` keeps
+the folder's line endings LF on every OS.
 
 ## First-party assets
 
