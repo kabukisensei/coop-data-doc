@@ -1,6 +1,7 @@
 /* coop-data-doc: what the Lineage page adds around the vendored screen
-   (lineage_widget.js, which stays unchanged): the "not fully traced" mark on
-   cards, the buttons in the lists under the graph, and the light/dark theme.
+   (lineage_widget.js, which stays unchanged): the "edited", "affected" and
+   "not fully traced" marks on cards, the buttons in the lists under the graph,
+   and the light/dark theme.
    No dependencies; the page reads fine without it. */
 (function () {
     "use strict";
@@ -45,6 +46,9 @@
         });
     }
     mark((data.untraced || []).map(function (u) { return u.id; }), "lv-untraced");
+    var impact = data.impact || {};
+    mark(impact.changed, "lv-edited");
+    mark(impact.affected, "lv-affected");
 
     // The screen redraws its cards and lists from scratch on every click, so the
     // marks are put back after each redraw. Adding a class is not a child-list

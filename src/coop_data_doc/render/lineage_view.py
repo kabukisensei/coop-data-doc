@@ -12,6 +12,10 @@ Nothing here adds a link: an object the docs could not fully trace is flagged
 and listed with the reason, because a graph that hid those would read as "safe
 to change" (hard rule 4).
 
+Given an :class:`Impact` (objects being edited and what is downstream of
+them), the same page marks both and opens by saying how many of the affected
+objects are not fully traced.
+
 Pure: returns data and writes files, never prints.
 """
 
@@ -19,6 +23,8 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from coop_data_doc.graph.model import LineageGraph, Node, NodeType
@@ -79,6 +85,39 @@ _FUZZY_MATCH = "its source was matched by a close name, not an exact one"
 # is expected or cosmetic (an unlayered object, a SELECT * view's column list).
 _FLAGGING_SEVERITIES = ("error", "warning")
 _NOT_TRACED = "NOT FULLY TRACED"
+# the marks an edit puts on a card: a sign before the name, a word after its kind
+_EDITED = ("\u270e ", "EDITED")
+_AFFECTED = ("\u26a0 ", "AFFECTED")
+
+
+@dataclass(frozen=True)
+class Impact:
+    """What an edit touches, as far as the graph knows. All ids are sorted."""
+
+    # the objects being edited that the graph holds
+    changed: tuple[str, ...] = ()
+    # everything downstream of them; an edited object is never counted here
+    affected: tuple[str, ...] = ()
+    # ids a baseline graph named (an edited object or one downstream of it) that
+    # the graph no longer holds: named on the page, never drawn
+    gone: tuple[str, ...] = ()
+
+
+def impact_from_map(graph: LineageGraph, impacts: Mapping[str, Iterable[str]]) -> Impact:
+    """The :class:`Impact` for ``{edited id: ids downstream of it}``, the shape
+    ``graph.diff.impact_map`` returns and ``impact`` prints.
+
+    The downstream ids come from the graph's own walk in data-flow direction
+    (``LineageGraph.downstream``), over the current graph or a baseline; this
+    only sorts them into what ``graph`` holds and what it no longer does.
+    """
+    seeds = set(impacts)
+    downstream = {node_id for ids in impacts.values() for node_id in ids} - seeds
+    return Impact(
+        changed=tuple(sorted(seeds & graph.nodes.keys())),
+        affected=tuple(sorted(downstream & graph.nodes.keys())),
+        gone=tuple(sorted((seeds | downstream) - graph.nodes.keys())),
+    )
 
 
 def untraced_reasons(
@@ -158,7 +197,13 @@ def _default_focus(graph: LineageGraph, order: list[str], degree: dict[str, int]
     return max(pool, key=lambda nid: degree.get(nid, 0)) if pool else None
 
 
-def view_data(graph: LineageGraph, *, issues: list[dict] | None = None, doc_base: str | None = None) -> dict:
+def view_data(
+    graph: LineageGraph,
+    *,
+    issues: list[dict] | None = None,
+    doc_base: str | None = None,
+    impact: Impact | None = None,
+) -> dict:
     """The screen's data for ``graph``: its columns, objects and links, plus
     what is not fully traced.
 
@@ -166,9 +211,12 @@ def view_data(graph: LineageGraph, *, issues: list[dict] | None = None, doc_base
     ``None`` means they were not read, and the page says so. ``doc_base`` is
     the relative path from the page to the portal's root when the object pages
     sit beside it (each object then links to its own page); ``None`` leaves the
-    links out.
+    links out. ``impact`` marks the edited and the affected objects and adds an
+    ``impact`` entry that also says which of them are not fully traced.
     """
     reasons, unattached = untraced_reasons(graph, issues)
+    changed = set(impact.changed) if impact else set()
+    affected = set(impact.affected) if impact else set()
     # a node type this table does not know yet still gets a column, after the rest
     types = sorted(
         {node.node_type.value for node in graph.nodes.values()},
@@ -202,7 +250,8 @@ def view_data(graph: LineageGraph, *, issues: list[dict] | None = None, doc_base
         node = graph.nodes[node_id]
         why = reasons.get(node_id, [])
         kind = _kind(node)
-        sub = kind + (f" | {_NOT_TRACED}" if why else "")
+        sign, word = _EDITED if node_id in changed else _AFFECTED if node_id in affected else ("", "")
+        sub = " | ".join(part for part in (kind, word, _NOT_TRACED if why else "") if part)
         detail = (
             f"Source file: {node.source_file}."
             if node.source_file
@@ -213,7 +262,7 @@ def view_data(graph: LineageGraph, *, issues: list[dict] | None = None, doc_base
         nodes.append(
             {
                 "id": node_id,
-                "label": node.qualified_display,
+                "label": sign + node.qualified_display,
                 "layer": node.node_type.value,
                 "layerLabel": _LAYER_LABEL.get(node.node_type.value, _kind_words(node.node_type.value)),
                 "kind": kind,
@@ -225,17 +274,31 @@ def view_data(graph: LineageGraph, *, issues: list[dict] | None = None, doc_base
                 "hrefLabel": "Open its page",
             }
         )
-    return {
+    data = {
         "layers": [{"id": value, "label": _LAYER_LABEL.get(value, _kind_words(value))} for value in types],
         "nodes": nodes,
         "edges": [{"from": up, "to": down} for up, down in links],
-        "defaultFocus": _default_focus(graph, order, degree),
+        # an impact view opens on the first edited object, with its downstream drawn
+        "defaultFocus": next((nid for nid in order if nid in changed), None)
+        or _default_focus(graph, order, degree),
         # "model", not "portfolio": the screen then shows every object it is given
         "scope": "model",
         "untraced": [{"id": nid, "why": reasons[nid]} for nid in order if nid in reasons],
         "unattached": unattached,
         "diagnostics": "read" if issues is not None else "not read",
     }
+    if impact is not None:
+        data["impact"] = {
+            "changed": list(impact.changed),
+            "affected": list(impact.affected),
+            "gone": list(impact.gone),
+            "untraced_changed": [nid for nid in impact.changed if nid in reasons],
+            "untraced_affected": [nid for nid in impact.affected if nid in reasons],
+            # not downstream as far as the graph knows, which is the point: an
+            # untraced object could depend on what is edited with no link to show it
+            "untraced_other": sorted(set(reasons) - changed - affected),
+        }
+    return data
 
 
 def _esc(text: object) -> str:
@@ -246,21 +309,65 @@ def _plural(count: int, one: str, many: str) -> str:
     return f"<b>{count}</b> {one if count == 1 else many}"
 
 
+def _impact_lines(impact: dict) -> list[str]:
+    """What an edit affects, and how far that answer can be trusted."""
+    changed, affected = len(impact["changed"]), len(impact["affected"])
+    lines = []
+    if changed:
+        lines.append(
+            f"Editing {_plural(changed, 'object', 'objects')} affects "
+            f"{_plural(affected, 'object', 'objects')} downstream. Edited objects are marked "
+            f"{_EDITED[0].strip()} and are not counted; affected ones are marked {_AFFECTED[0].strip()}."
+        )
+    else:
+        lines.append("No object in the docs is marked as edited, so none is marked as affected.")
+    if impact["untraced_affected"]:
+        count = len(impact["untraced_affected"])
+        lines.append(
+            f"<b>{count}</b> of the affected objects {'is' if count == 1 else 'are'} not fully traced "
+            '(marked <span class="lv-q">?</span>): what depends on '
+            f"{'it' if count == 1 else 'them'} may be more than the graph shows."
+        )
+    elif affected:
+        lines.append("None of the affected objects is marked not fully traced.")
+    if impact["untraced_changed"]:
+        count = len(impact["untraced_changed"])
+        lines.append(
+            f"{_plural(count, 'edited object is', 'edited objects are')} not fully traced: "
+            "more may depend on what is edited than is marked."
+        )
+    if impact["untraced_other"]:
+        count = len(impact["untraced_other"])
+        lines.append(
+            f"{_plural(count, 'other object is', 'other objects are')} not fully traced and could "
+            "depend on what is edited without a link in the graph (listed under the graph)."
+        )
+    if impact["gone"]:
+        lines.append(
+            f"{_plural(len(impact['gone']), 'object', 'objects')} the baseline named "
+            f"{'is' if len(impact['gone']) == 1 else 'are'} no longer in the docs (listed under the graph)."
+        )
+    return lines
+
+
 def _banner(data: dict) -> str:
     """The sentences the page opens with: what it shows and what it cannot."""
     untraced, unattached = len(data["untraced"]), len(data["unattached"])
-    lines = [
-        (
-            f"{_plural(len(data['nodes']), 'object', 'objects')}, "
-            f"{_plural(len(data['edges']), 'link', 'links')}. "
-            "Click an object to see what feeds it and what depends on it."
-        )
-    ]
-    if untraced:
-        lines.append(
-            f"{_plural(untraced, 'object is', 'objects are')} not fully traced (marked "
-            '<span class="lv-q">?</span>, listed under the graph): links to or from them may be missing.'
-        )
+    if "impact" in data:
+        lines = _impact_lines(data["impact"])
+    else:
+        lines = [
+            (
+                f"{_plural(len(data['nodes']), 'object', 'objects')}, "
+                f"{_plural(len(data['edges']), 'link', 'links')}. "
+                "Click an object to see what feeds it and what depends on it."
+            )
+        ]
+        if untraced:
+            lines.append(
+                f"{_plural(untraced, 'object is', 'objects are')} not fully traced (marked "
+                '<span class="lv-q">?</span>, listed under the graph): links to or from them may be missing.'
+            )
     if unattached:
         lines.append(
             f"{_plural(unattached, 'diagnostic names', 'diagnostics name')} no single object "
@@ -271,8 +378,12 @@ def _banner(data: dict) -> str:
             "The run's diagnostics were not read for this page: only the markers stored in the graph are shown."
         )
     lines.append(
-        "The graph holds the links found in the documented files. An empty list does not prove "
-        "that nothing depends on an object."
+        "The graph holds the links found in the documented files. "
+        + (
+            "It does not prove that nothing else is affected."
+            if "impact" in data
+            else "An empty list does not prove that nothing depends on an object."
+        )
     )
     return "".join(f"<p>{line}</p>" for line in lines)
 
@@ -286,18 +397,67 @@ def _chip(node: dict, untraced: bool) -> str:
     )
 
 
+def _object_list(element_id: str, title: str, note: str, ids: list[str], by_id: dict, untraced: set) -> str:
+    """One whole list of objects under the graph, each a chip with its kind."""
+    items = "".join(
+        f'<li>{_chip(by_id[nid], nid in untraced)} <span class="lv-kind">{_esc(by_id[nid]["kind"])}</span>'
+        + (' <span class="lv-tag">not fully traced</span>' if nid in untraced else "")
+        + "</li>"
+        for nid in ids
+    )
+    return (
+        f'<details class="lv-list" id="{element_id}" open><summary>{title} ({len(ids)})</summary>'
+        f"<p>{note}</p><ul>{items}</ul></details>"
+    )
+
+
 def _lists(data: dict) -> str:
     """The lists under the graph. They are whole: the screen itself shows at
     most 120 cards in a column and 300 names in its side list."""
     by_id = {node["id"]: node for node in data["nodes"]}
+    untraced = {entry["id"] for entry in data["untraced"]}
+    impact = data.get("impact") or {"changed": [], "affected": [], "gone": []}
+    tag = dict.fromkeys(impact["changed"], "edited") | dict.fromkeys(impact["affected"], "affected")
     parts: list[str] = []
+    if impact["changed"]:
+        parts.append(
+            _object_list(
+                "lv-edited",
+                "Edited",
+                "The objects this view was asked about.",
+                impact["changed"],
+                by_id,
+                untraced,
+            )
+        )
+    if impact["affected"]:
+        parts.append(
+            _object_list(
+                "lv-affected",
+                "Affected downstream",
+                "Everything the graph says takes its data, directly or through other objects, from an "
+                "edited object. Type AFFECTED in the search box to list them beside the graph.",
+                impact["affected"],
+                by_id,
+                untraced,
+            )
+        )
+    if impact["gone"]:
+        gone = "".join(f"<li><code>{_esc(nid)}</code></li>" for nid in impact["gone"])
+        parts.append(
+            f'<details class="lv-list" id="lv-gone" open><summary>No longer in the docs ({len(impact["gone"])})'
+            "</summary><p>The baseline graph holds these and the current one does not: removed or renamed "
+            "since. They have no card in the graph above, and no link is drawn for them.</p>"
+            f"<ul>{gone}</ul></details>"
+        )
     if data["untraced"]:
         items = []
         for entry in data["untraced"]:
             node = by_id[entry["id"]]
             why = "".join(f"<li>{_esc(reason)}</li>" for reason in entry["why"])
+            mark = f' <span class="lv-tag">{tag[entry["id"]]}</span>' if entry["id"] in tag else ""
             items.append(
-                f'<li>{_chip(node, True)} <span class="lv-kind">{_esc(node["kind"])}</span>'
+                f'<li>{_chip(node, True)} <span class="lv-kind">{_esc(node["kind"])}</span>{mark}'
                 f'<ul class="lv-why">{why}</ul></li>'
             )
         parts.append(
@@ -346,7 +506,7 @@ _PAGE = """\
 <h1>Lineage: {title}</h1>
 <button type="button" class="lin-btn" id="lvTheme">Light / dark</button>
 </header>
-<div class="lv-banner">{banner}</div>
+<div class="{banner_class}">{banner}</div>
 <div class="lin-not-found-note" id="lineageNotFoundNote"></div>
 <div class="lineage-app" data-lineage-id="{data_id}"></div>
 {lists}
@@ -363,6 +523,7 @@ def render_page(data: dict, project_name: str) -> str:
     return _PAGE.format(
         generator=GENERATOR,
         title=_esc(project_name),
+        banner_class="lv-banner lv-impact" if "impact" in data else "lv-banner",
         banner=_banner(data),
         data_id=DATA_ID,
         lists=_lists(data),
@@ -386,6 +547,7 @@ def write_lineage_view(
     *,
     issues: list[dict] | None = None,
     doc_base: str | None = None,
+    impact: Impact | None = None,
 ) -> dict:
     """Write the page and the screen's files into ``out_dir``; returns the
     page's data. Safe to run again over its own output; removes nothing.
@@ -398,7 +560,7 @@ def write_lineage_view(
     assets.mkdir(parents=True, exist_ok=True)
     for name in ASSET_NAMES:
         (assets / name).write_bytes((ASSET_DIR / name).read_bytes().replace(b"\r\n", b"\n"))
-    data = view_data(graph, issues=issues, doc_base=doc_base)
+    data = view_data(graph, issues=issues, doc_base=doc_base, impact=impact)
     (out_dir / "index.html").write_text(render_page(data, project_name), encoding="utf-8", newline="\n")
     return data
 

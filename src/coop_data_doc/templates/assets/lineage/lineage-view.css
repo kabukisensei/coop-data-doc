@@ -48,6 +48,14 @@ body { padding: 14px 16px 28px; }
   font-weight: 700;
 }
 
+/* an edit: the edited card stands out, each affected card carries a bar on
+   its right edge (the left edge is the screen's own upstream/downstream bar) */
+.lin-node.lv-edited { box-shadow: 0 0 0 3px var(--warn); }
+.lin-node.lv-affected { border-right: 5px solid var(--warn); }
+.lin-nav-item.lv-edited > span,
+.lin-nav-item.lv-affected > span { color: var(--warn); }
+.lv-impact { border-color: var(--warn); }
+
 /* the lists under the graph */
 .lv-list {
   margin-top: 12px;
@@ -62,4 +70,13 @@ body { padding: 14px 16px 28px; }
 .lv-list li { margin: 5px 0; overflow-wrap: anywhere; }
 .lv-list .lv-why { margin: 2px 0 0; color: var(--fg-muted); font-size: 12.5px; }
 .lv-kind { color: var(--fg-muted); font-size: 12px; }
+.lv-tag {
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+}
 button.dep-chip { cursor: pointer; }

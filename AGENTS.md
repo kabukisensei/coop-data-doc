@@ -83,6 +83,12 @@ All commands exit with these codes:
   - JSON shape: `{"<node_id>": ["<downstream_node_id_1>", "<downstream_node_id_2>", ...]}`. It maps seeded/changed node IDs to their downstream node IDs.
 
 
+- **`coop-data-doc lineage-view`**: Writes the clickable lineage page (the portal's Lineage screen) as a self-contained folder, from the built `graph.json`, and marks what an edit affects. `--changed OBJECT` (repeat it, or list more objects after it) names the objects being edited: a node id or a name, resolved as `lineage` resolves it. Each is marked as edited and everything downstream of it, in data-flow direction, as affected; an edited object is never counted as affected. `--files PATH` marks the objects a source file defines; `--baseline PATH` / `--git REF` mark what differs from a baseline graph (the same seeds `impact` reports, read the same way). With none of these it writes the plain screen. `--out DIR` picks the folder (default: `lineage-view` beside `output.dir`); it must not overlap a source folder, `output.dir` or `output.site_dir`, and a folder holding an `index.html` this command did not write is left alone.
+  - Exit `1` and nothing written when a name matches several objects (the message lists the candidate ids), matches none, a `--files` path defines no object, or the folder is refused.
+  - Reads `diagnostics.json` beside the graph for what is not fully traced; without it only the markers stored in the graph are used (`"diagnostics": "not read"`).
+  - stdout JSON: `{"path": "<index.html>", "objects": N, "links": N, "changed": [ids], "affected": [ids], "gone": [ids], "untraced": {"changed": [ids], "affected": [ids], "other": [ids]}, "diagnostics": "read" | "not read"}`. `gone` are ids a baseline named that the built graph no longer holds (listed on the page, never drawn). `untraced.affected` are affected objects whose own lineage is incomplete; `untraced.other` are untraced objects the graph does not link to the edit, which could still depend on it. **An empty `affected` does not prove nothing is affected: read `untraced` first.** The page's embedded data carries the same under `impact` (`changed`, `affected`, `gone`, `untraced_changed`, `untraced_affected`, `untraced_other`).
+
+
 - **`coop-data-doc findings`**: Emits data-doc diagnostics (dynamic SQL, unresolved refs, etc.) as a standard JSON review-findings envelope. This makes coop-data-doc a first-class producer of findings that can be consumed by other suite tools.
 
 
@@ -138,6 +144,7 @@ the always-dropped system schemas (`sys`, `information_schema`, `tempdb`,
 `guest`, `db_*`) still win. The setup wizard writes it as the union of the
 schemas checked in its layer questions, so wizard-produced configs are strictly
 opt-in. `config-set` accepts it like any other key.
+| `coop-data-doc lineage-view` | Write the clickable lineage page as its own folder, marking edited objects and everything downstream (JSON summary on stdout) | `--changed` (repeatable), `--files`, `--baseline`, `--git`, `--out`, `--config` |
 | `coop-data-doc lineage OBJECT` | Print one object's lineage from the built `graph.json` (JSON); `--column COL` traces one column back to its source columns through views, procs and triggers | `--depth`, `--column`, `--config` |
 | `coop-data-doc show-config` | Print the current config as JSON (the `config-set` shape) | `--config` |
 | `coop-data-doc config-set` | Apply a JSON patch to the config, non-interactively | `--from-json` (file or `-`), `--config` |

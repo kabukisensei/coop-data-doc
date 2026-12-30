@@ -2083,6 +2083,47 @@ def findings(config_path: str | None, out_file, no_parse_cache: bool) -> None:
     out_file.write(json.dumps(envelope, indent=2, sort_keys=True) + "\n")
 
 
+def _baseline_graph(
+    config: Config, current_graph_path: Path, baseline_path: str | None, git_ref: str | None
+) -> LineageGraph | None:
+    """The graph `impact` and `lineage-view` compare the built one against: a
+    baseline file, or the built graph's own path as committed at a git ref.
+    ``None`` when neither was asked for."""
+    import subprocess
+
+    if baseline_path:
+        return LineageGraph.model_validate(json.loads(Path(baseline_path).read_text(encoding="utf-8")))
+    if not git_ref:
+        return None
+    # `git show REF:PATH` names PATH from the worktree root whatever the cwd,
+    # while the output folder is config-relative (issue #82): resolve the
+    # graph against the worktree that holds the config, never against the
+    # config folder, so a nested project reads its own committed graph and
+    # a sibling output folder (`../data-docs`) still works.
+    try:
+        toplevel = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"], cwd=config.base_dir, stderr=subprocess.DEVNULL
+        )
+    except (subprocess.CalledProcessError, OSError):
+        raise click.ClickException(
+            f"{config.base_dir} is not inside a git worktree, so --git {git_ref} has no baseline to read"
+        )
+    worktree = Path(toplevel.decode("utf-8").strip()).resolve()
+    try:
+        rel_path = current_graph_path.resolve().relative_to(worktree).as_posix()
+    except ValueError:
+        raise click.ClickException(
+            f"the built graph {current_graph_path} is outside the git worktree {worktree}, so --git {git_ref} cannot read its committed baseline"
+        )
+    try:
+        old_json_bytes = subprocess.check_output(
+            ["git", "show", f"{git_ref}:{rel_path}"], cwd=config.base_dir, stderr=subprocess.DEVNULL
+        )
+        return LineageGraph.model_validate(json.loads(old_json_bytes.decode("utf-8")))
+    except subprocess.CalledProcessError:
+        raise click.ClickException(f"Could not read {rel_path} from git ref {git_ref}")
+
+
 @cli.command()
 @click.option("--config", "config_path", default=None, help="Config file path (default: discover).")
 @click.option(
@@ -2115,8 +2156,6 @@ def impact(
     with_evidence: bool,
 ) -> None:
     """Change-impact diff against a baseline graph.json (e.g., git main)."""
-    import subprocess
-
     from coop_data_doc.graph.diff import impact_map
 
     config = _load_config(config_path)
@@ -2128,38 +2167,8 @@ def impact(
         )
     current_graph = LineageGraph.model_validate(json.loads(current_graph_path.read_text(encoding="utf-8")))
 
-    old_graph = None
-    if baseline_path:
-        old_graph = LineageGraph.model_validate(json.loads(Path(baseline_path).read_text(encoding="utf-8")))
-    elif git_ref:
-        # `git show REF:PATH` names PATH from the worktree root whatever the cwd,
-        # while the output folder is config-relative (issue #82): resolve the
-        # graph against the worktree that holds the config, never against the
-        # config folder, so a nested project reads its own committed graph and
-        # a sibling output folder (`../data-docs`) still works.
-        try:
-            toplevel = subprocess.check_output(
-                ["git", "rev-parse", "--show-toplevel"], cwd=config.base_dir, stderr=subprocess.DEVNULL
-            )
-        except (subprocess.CalledProcessError, OSError):
-            raise click.ClickException(
-                f"{config.base_dir} is not inside a git worktree, so --git {git_ref} has no baseline to read"
-            )
-        worktree = Path(toplevel.decode("utf-8").strip()).resolve()
-        try:
-            rel_path = current_graph_path.resolve().relative_to(worktree).as_posix()
-        except ValueError:
-            raise click.ClickException(
-                f"the built graph {current_graph_path} is outside the git worktree {worktree}, so --git {git_ref} cannot read its committed baseline"
-            )
-        try:
-            old_json_bytes = subprocess.check_output(
-                ["git", "show", f"{git_ref}:{rel_path}"], cwd=config.base_dir, stderr=subprocess.DEVNULL
-            )
-            old_graph = LineageGraph.model_validate(json.loads(old_json_bytes.decode("utf-8")))
-        except subprocess.CalledProcessError:
-            raise click.ClickException(f"Could not read {rel_path} from git ref {git_ref}")
-    else:
+    old_graph = _baseline_graph(config, current_graph_path, baseline_path, git_ref)
+    if old_graph is None:
         raise click.ClickException("Must provide --baseline or --git")
 
     impacts, seed_graphs = impact_map(old_graph, current_graph, files_list)
@@ -2197,3 +2206,156 @@ def impact(
                 else:
                     click.echo(f"- {d_node.qualified_display} ({d_node.node_type.value})")
             click.echo()
+
+
+def _lineage_view_out_dir(config: Config, out_dir_str: str | None) -> Path:
+    """Where `lineage-view` writes: ``--out``, or ``lineage-view`` beside the docs
+    folder. Refused when it overlaps a source folder or either output folder
+    (the rule the config's own outputs follow), or already holds a page this
+    command did not write."""
+    from coop_data_doc.config import output_dirs_conflict
+    from coop_data_doc.render.lineage_view import is_lineage_view_page
+
+    out_dir = (
+        (Path.cwd() / out_dir_str).resolve() if out_dir_str else config.output_dir().parent / "lineage-view"
+    )
+    taken = [(f"source folder '{key}'", config.repo_root(key)) for key in sorted(config.repos)]
+    taken += [
+        ("docs folder (output.dir)", config.output_dir()),
+        ("site folder (output.site_dir)", config.site_dir()),
+    ]
+    for what, folder in taken:
+        if output_dirs_conflict(out_dir, folder):
+            raise click.ClickException(
+                f"--out {out_dir} overlaps the {what} {folder}. Give a folder of its own with --out, "
+                "outside the source folders and both output folders."
+            )
+    if out_dir.exists() and not out_dir.is_dir():
+        raise click.ClickException(f"--out {out_dir} is a file, not a folder.")
+    page = out_dir / "index.html"
+    if page.exists() and not is_lineage_view_page(page):
+        raise click.ClickException(
+            f"--out {out_dir} already holds an index.html this command did not write. "
+            "It is left as it is: give another folder with --out."
+        )
+    return out_dir
+
+
+@cli.command("lineage-view")
+@click.argument("objects", nargs=-1)
+@click.option(
+    "--changed",
+    "changed",
+    multiple=True,
+    help="An object being edited: a node id or a name, resolved as `lineage` does. "
+    "Repeat it, or list more objects after it.",
+)
+@click.option(
+    "--out",
+    "out_dir_str",
+    default=None,
+    help="Folder to write the page into (default: lineage-view beside the docs folder).",
+)
+@click.option(
+    "--baseline",
+    "baseline_path",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Mark what differs from this baseline graph.json, as `impact --baseline` seeds it.",
+)
+@click.option("--git", "git_ref", help="Mark what differs from the graph.json committed at this git ref.")
+@click.option("--files", "files_list", multiple=True, help="Mark the objects these source files define.")
+@click.option("--config", "config_path", default=None, help="Config file path (default: discover).")
+def lineage_view(
+    objects: tuple[str, ...],
+    changed: tuple[str, ...],
+    out_dir_str: str | None,
+    baseline_path: str | None,
+    git_ref: str | None,
+    files_list: tuple[str, ...],
+    config_path: str | None,
+) -> None:
+    """Write the clickable lineage page as a folder of its own, marking what an edit affects.
+
+    Reads the BUILT graph.json. The objects named with --changed (or after it)
+    are marked as edited and everything downstream of them, in data-flow
+    direction, as affected. Affected objects the docs could not fully trace are
+    counted where the page opens. An ambiguous name lists its candidates and
+    nothing is written. Prints a JSON summary.
+    """
+    from coop_data_doc.graph.diff import impact_map
+    from coop_data_doc.render.lineage_view import impact_from_map, write_lineage_view
+
+    config = _load_config(config_path)
+    graph_path = config.output_dir() / "graph.json"
+    if not graph_path.is_file():
+        raise click.ClickException(f"no built graph at {graph_path} — run `coop-data-doc build` first.")
+    graph = LineageGraph.model_validate(json.loads(graph_path.read_text(encoding="utf-8")))
+
+    # every name is resolved before anything is written; one bad name stops the run
+    seeds: list[str] = []
+    problems: list[str] = []
+    for query in (*changed, *objects):
+        matches = _match_nodes(graph, query)
+        if len(matches) == 1:
+            seeds.append(matches[0])
+        elif matches:
+            problems.append(
+                f"'{query}' matches {len(matches)} objects ({', '.join(matches)}): "
+                "pass the id of the one being edited"
+            )
+        else:
+            problems.append(f"no object matching '{query}' in the docs")
+
+    baseline = _baseline_graph(config, graph_path, baseline_path, git_ref)
+    defined = {node.source_file for g in (graph, baseline) if g is not None for node in g.nodes.values()}
+    problems += [
+        f"no object in the docs is defined by '{path}' (source files are named as in graph.json)"
+        for path in files_list
+        if path not in defined
+    ]
+    if problems:
+        raise click.ClickException("; ".join(problems) + ". Nothing was written.")
+
+    impact = None
+    if seeds or files_list or baseline is not None:
+        # the same seeds `impact` reports: the diff against the baseline, or the
+        # objects of --files (in the built graph when there is no baseline)
+        impacts: dict[str, list[str]] = {}
+        if files_list or baseline is not None:
+            impacts, _seed_graphs = impact_map(baseline or graph, graph, files_list)
+        for node_id in seeds:
+            impacts[node_id] = sorted({*impacts.get(node_id, ()), *graph.downstream(node_id)})
+        impact = impact_from_map(graph, impacts)
+
+    # the diagnostics the build left beside the graph say what else is not traced
+    issues = None
+    try:
+        loaded = json.loads((graph_path.parent / "diagnostics.json").read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("issues"), list):
+            issues = loaded["issues"]
+    except (OSError, ValueError):
+        pass
+
+    out_dir = _lineage_view_out_dir(config, out_dir_str)
+    data = write_lineage_view(out_dir, graph, config.project_name, issues=issues, impact=impact)
+    marks = data.get("impact", {})
+    click.echo(
+        json.dumps(
+            {
+                "path": str(out_dir / "index.html"),
+                "objects": len(data["nodes"]),
+                "links": len(data["edges"]),
+                "changed": marks.get("changed", []),
+                "affected": marks.get("affected", []),
+                "gone": marks.get("gone", []),
+                "untraced": {
+                    "changed": marks.get("untraced_changed", []),
+                    "affected": marks.get("untraced_affected", []),
+                    "other": marks.get("untraced_other", [u["id"] for u in data["untraced"]]),
+                },
+                "diagnostics": data["diagnostics"],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )

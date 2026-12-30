@@ -169,7 +169,10 @@ from pbi-doc-generator, MIT, its script unchanged) as one self-contained
 folder. The portal page frames that folder, so the screen's stylesheet and the
 Material theme never meet. Links are drawn from `Edge.flow()`; objects with a
 not-traced marker or a warning on their file are flagged and listed, never
-given an edge.
+given an edge. `lineage-view` writes the same folder on its own with an edit
+marked: the seeds come from `--changed` names or from `graph.diff.impact_map`
+(the baseline modes of `impact`), the affected set from
+`LineageGraph.downstream`.
 
 **Human content survives regeneration.** Each page has a Business Intent
 block between `<!-- intent:begin/end -->` markers; the renderer carries the
