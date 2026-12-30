@@ -267,6 +267,30 @@ One page per object. **Read the `path` field in front-matter** to locate; do not
 
 Human-facing HTML portal. Works over `file://` with no network.
 
+### `data-docs/lineage.md`, `data-docs-site/lineage-view/index.html`
+
+The portal's **Lineage** page: the whole graph as a clickable screen (click an object for
+its upstream and downstream). `lineage.md` is a fixed wrapper page written by every
+`build`/`update`; the screen itself is the self-contained folder `lineage-view/`
+(`index.html` plus `assets/`), written with the HTML site only (not under `--skip-html`),
+first into the docs folder and copied from there into the site. It is for people: agents
+read `manifest.json`. Links are drawn in data-flow direction. The page embeds its data as
+JSON in `<script type="application/json" id="coopLineageData">`: the screen's `layers`,
+`nodes` (`id` is the node id) and `edges` (`from` upstream, `to` downstream), plus
+
+- `untraced`: `[{"id": "<node id>", "why": ["<reason>", ...]}]` for every object whose
+  lineage the docs know is incomplete: it carries `unresolved`, `skipped`,
+  `partition_source_unresolved`, `dynamic_sql_untraced`, `pbix_model_opaque`,
+  `declared_model_unresolved`, `unresolved_bindings`, `unmatched_dax_refs`,
+  `cache_review_required`, `cache_source_unverified`, `parse_quality: "regex_fallback"`
+  or a fuzzy source match; or an edge names an id that is not a node; or an error- or
+  warning-severity diagnostic names its source file (every object a file defines is
+  flagged; info-severity diagnostics flag nothing).
+- `unattached`: the error and warning diagnostics whose file is no object's source file.
+
+Both are shown on the page (a question mark on the object, and lists under the graph). No
+edge is ever added for them.
+
 ### `.lineage-cache.json`
 
 Mapping answers from interactive runs. **Commit this file.** It makes subsequent runs fully automatic.

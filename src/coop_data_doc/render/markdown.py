@@ -18,6 +18,7 @@ from pathlib import Path
 from coop_data_doc.graph.model import EdgeType, LineageGraph, Node, NodeType, normalize_identifier
 from coop_data_doc.graph.serialize import to_json_str
 from coop_data_doc.render.estate_map import render_estate_map_page
+from coop_data_doc.render.lineage_view import render_lineage_md
 from coop_data_doc.render.paths import doc_relpath, slug
 from coop_data_doc.render.unused_fields import unused_fields
 
@@ -1104,6 +1105,11 @@ def render_markdown(
     estate_map_path = out_dir / "estate_map.md"
     estate_map_path.write_text(render_estate_map_page(graph), encoding="utf-8", newline="\n")
     written.append(estate_map_path)
+
+    # the portal's Lineage page; the screen it frames is written with the site
+    lineage_path = out_dir / "lineage.md"
+    lineage_path.write_text(render_lineage_md(), encoding="utf-8", newline="\n")
+    written.append(lineage_path)
 
     # findings.md came only from the retired review-findings composition; a
     # portal built before its removal loses the stale page on the next build.

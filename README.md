@@ -220,6 +220,13 @@ source" tree** that walks a measure or gold table all the way down to its bronze
 **Unused measures** and **Unused tables and columns** roll-ups for cleanup, and reports nested under the model they draw
 from.
 
+The **Lineage** page in the sidebar is the whole estate as one clickable graph. Click an
+object and it shows what feeds it and what depends on it, with a search box and a link to
+each object's own page. Objects the docs could not fully trace (dynamic SQL, an unmapped
+or unrecognised source, a warning on their file) are marked with a question mark and
+listed under the graph with the reason, so a quiet graph is never read as "nothing
+depends on this".
+
 **Step 5 (recommended) — commit everything.** One command at a time:
 
 ```bash
@@ -854,6 +861,12 @@ The package vendors `iframe-worker` 1.0.4 (MIT) so generated sites search over
 (collapsible lineage trees) and `nav-collapse.js` (desktop sidebar-collapse
 toggle) — hand-rolled rather than vendored to stay within the no-CDN rule. See
 `src/coop_data_doc/templates/assets/README.md` for provenance.
+
+The Lineage page's screen is the lineage screen of
+[pbi-doc-generator](https://github.com/djrien-ai/pbi-doc-generator) (MIT, Copyright (c)
+2024-2026 Rien Scheerlinck): its script unchanged, and the part of its stylesheet the
+screen uses. The licence notice is `templates/assets/lineage/LICENSE-pbi-doc-generator.txt`
+and is copied next to the screen's files in every site built.
 
 ## Development
 

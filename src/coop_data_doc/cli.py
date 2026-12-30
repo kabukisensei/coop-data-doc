@@ -1707,11 +1707,12 @@ def _run_build(
         graph,
         branding=config.branding,
         config_dir=config.base_dir,
+        issues=diagnostics.to_json()["issues"],
     )
     if serve:
         os.execvp(sys.executable, [sys.executable, "-m", "mkdocs", "serve", "-f", str(mkdocs_config)])
-    # one page per node, plus index.md + diagnostics.md
-    page_total = len(graph.nodes) + 2
+    # one page per node, plus index.md, estate_map.md, lineage.md + diagnostics.md
+    page_total = len(graph.nodes) + 4
     if progress.enabled:
         with progress.bar(f"Building HTML site ({len(graph.nodes)} pages)", total=page_total) as tick:
             build_site(mkdocs_config, config.site_dir(), on_page=tick)
