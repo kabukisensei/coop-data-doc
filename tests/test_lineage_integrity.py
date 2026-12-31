@@ -110,17 +110,43 @@ def test_report_path_binding_does_not_link_same_basename_elsewhere(tmp_path):
     assert any(w.category == "pbir_external_model" for w in warnings)
 
 
+@pytest.mark.parametrize("name", ["SemanticModel", "Model", "Shared"])
+def test_bim_folder_names_separate_models(tmp_path, name):
+    from coop_data_doc.parsers.bim import parse_bim
+
+    entries = [
+        entry(
+            tmp_path,
+            f"{folder}/model.bim",
+            json.dumps(
+                {
+                    "name": name,
+                    "model": {
+                        "tables": [{"name": "Orders", "measures": [{"name": "Count", "expression": "1"}]}]
+                    },
+                }
+            ),
+            FileKind.BIM,
+        )
+        for folder in ("Nested/A", "B.SemanticModel")
+    ]
+    for order in (entries, entries[::-1]):
+        graph = LineageGraph()
+        assert not parse_bim(order, graph)
+        for key in ("a", "b"):
+            assert graph.nodes[f"semantic_model:{key}"].metadata["bim_name"] == name
+            assert f"pbi_table:{key}.orders" in graph.nodes
+            assert f"measure:{key}.count" in graph.nodes
+
+
 def test_bim_default_name_collision_names_both_files(tmp_path):
-    # issue #148: two .bim files that keep the default name "SemanticModel" are
-    # still not merged, but the diagnostic says which name collided, in which two
-    # files, and where a .bim's model name comes from
     from coop_data_doc.parsers.bim import parse_bim
 
     graph = LineageGraph()
     entries = [
         entry(
             tmp_path,
-            f"{folder}/model.bim",
+            f"{folder}/Shared/model.bim",
             json.dumps({"name": "SemanticModel", "model": {"tables": [{"name": folder}]}}),
             FileKind.BIM,
         )
@@ -129,10 +155,11 @@ def test_bim_default_name_collision_names_both_files(tmp_path):
     warnings = parse_bim(entries, graph)
     collisions = [w for w in warnings if w.category == "identity_collision"]
     assert len(collisions) == 1
-    assert collisions[0].file == "B/model.bim"
+    assert collisions[0].file == "B/Shared/model.bim"
     message = collisions[0].message
     assert "'SemanticModel'" in message
-    assert "B/model.bim" in message and "A/model.bim" in message
+    assert "B/Shared/model.bim" in message and "A/Shared/model.bim" in message
+    assert "Shared" in message and "folder" in message
     assert 'top-level "name"' in message
 
 
@@ -328,3 +355,88 @@ def test_tmdl_measure_on_quoted_table_with_hyphens(tmp_path):
         "pbi_table:sales.north--south",
         "pbi_table:sales.other",
     }
+
+
+def test_bim_build_uses_folder_and_keeps_unique_names(tmp_path):
+    from click.testing import CliRunner
+
+    from coop_data_doc.cli import cli
+
+    config = tmp_path / "coop-data-doc.yml"
+    config.write_text(
+        'project_name: Fixture\nrepos:\n  powerbi: {path: ./powerbi, include: ["**/*.bim"]}\noutput: {dir: ./docs, site_dir: ./site}\n'
+    )
+    for folder, name in [("A", "SemanticModel"), ("B", "SemanticModel"), ("C", "Metrics")]:
+        entry(
+            tmp_path,
+            f"{folder}/model.bim",
+            json.dumps({"name": name, "model": {"tables": [{"name": folder}]}}),
+            FileKind.BIM,
+        )
+    result = CliRunner().invoke(cli, ["build", "--config", str(config), "--non-interactive", "--skip-html"])
+    assert result.exit_code == 0, result.output
+    nodes = json.loads((tmp_path / "docs/graph.json").read_text())["nodes"]
+    assert {"semantic_model:a", "semantic_model:b", "semantic_model:metrics"} <= nodes.keys()
+
+
+def test_bim_rejects_conflicting_definitions(tmp_path):
+    from coop_data_doc.parsers.bim import parse_bim
+
+    def bim(folder, name, table="Orders", filename="model"):
+        return entry(
+            tmp_path,
+            f"{folder}/{filename}.bim",
+            json.dumps({"name": name, "model": {"tables": [{"name": table}]}}),
+            FileKind.BIM,
+        )
+
+    graph = LineageGraph()
+    parse_tmdl([entry(tmp_path, "Sales.SemanticModel/definition/tables/a.tmdl", "table A")], graph)
+    assert parse_bim([bim("Sales.SemanticModel", "Model")], graph)[0].category == "identity_collision"
+    assert parse_bim([bim("Sales.SemanticModel", "Metrics")], graph)[0].category == "identity_collision"
+    duplicate = entry(
+        tmp_path,
+        "A/duplicate.bim",
+        json.dumps(
+            {"name": "One", "model": {"tables": [{"name": "Dealer's Sales"}, {"name": "Dealers Sales"}]}}
+        ),
+        FileKind.BIM,
+    )
+    assert parse_bim([duplicate], LineageGraph())[0].category == "identity_collision"
+    for pair in (
+        [bim("Sales.EU", "Model"), bim("A", "Sales", "EU.Orders")],
+        [bim("C", "Metrics"), bim("B", "", filename="Metrics")],
+    ):
+        assert parse_bim(pair, LineageGraph())[0].category == "identity_collision"
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_bim_connections_use_unique_catalog_not_folder(tmp_path, duplicate):
+    from coop_data_doc.parsers.bim import parse_bim
+    from coop_data_doc.parsers.tmdl import link_composite_models
+
+    graph = LineageGraph()
+    folders = ["Sales", "Model"] if duplicate else ["Sales"]
+    parse_bim(
+        [entry(tmp_path, f"{folder}/model.bim", '{"name":"Model"}', FileKind.BIM) for folder in folders],
+        graph,
+    )
+    report = entry(
+        tmp_path,
+        "Thin.Report/definition.pbir",
+        json.dumps({"datasetReference": {"byConnection": {"connectionString": 'initial catalog="Model"'}}}),
+        FileKind.PBIR_DEFINITION,
+    )
+    assert bool(parse_pbir_definitions([report], graph)) == duplicate
+    graph.add_node(
+        Node(
+            id="pbi_table:other.orders",
+            node_type=NodeType.PBI_TABLE,
+            schema_name="other",
+            name="orders",
+            metadata={"model_source": {"model": "Model"}},
+        )
+    )
+    assert bool(link_composite_models(graph)) == duplicate
+    for key in ("report:thin", "pbi_table:other.orders"):
+        assert graph.upstream(key) == ([] if duplicate else ["semantic_model:sales"])

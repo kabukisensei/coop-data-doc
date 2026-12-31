@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
@@ -64,6 +65,25 @@ def _dict_entries(value, label: str, file: str, warnings: list[ParseWarning]) ->
     return out
 
 
+def _member_id(
+    graph: LineageGraph, model: Node, kind: NodeType, name: str, warnings: list[ParseWarning]
+) -> str | None:
+    # Dots in a folder or member can yield the same flattened id across models.
+    key = Node.make_id(kind, model.name, name)
+    prior = graph.nodes.get(key)
+    if prior is not None:
+        warnings.append(
+            ParseWarning(
+                file=model.source_file,
+                category="identity_collision",
+                message=f"{key} also belongs to {prior.schema_name} in {prior.source_file}; "
+                "use unique member and model names",
+            )
+        )
+        return None
+    return key
+
+
 def parse_bim(
     entries: list[FileEntry],
     graph: LineageGraph,
@@ -75,6 +95,8 @@ def parse_bim(
     ``on_file`` (optional) is called once per entry for progress reporting.
     """
     warnings: list[ParseWarning] = []
+    # Resolve duplicate names symmetrically, before any table or measure ids are made.
+    models: list[tuple[FileEntry, dict, str | None]] = []
     for entry in entries:
         if on_file:
             on_file(entry.path)
@@ -102,12 +124,34 @@ def parse_bim(
                 )
             )
             model = {}
-        model_name = data.get("name")
-        name_from_json = isinstance(model_name, str) and bool(model_name)
-        if not name_from_json:
-            model_name = PurePosixPath(entry.path).stem
+        raw = data.get("name")
+        models.append((entry, model, raw if isinstance(raw, str) and raw.strip() else None))
+
+    counts = Counter(normalize_identifier(raw) for _, _, raw in models if raw)
+    existing_ids = set(graph.nodes)
+    by_scope = {
+        tuple(node.metadata["source_identity"]): node
+        for node in graph.nodes.values()
+        if node.node_type is NodeType.SEMANTIC_MODEL and node.metadata.get("source_identity")
+    }
+    for entry, model, raw in models:
+        path = PurePosixPath(entry.path)
+        model_name = raw or path.stem
+        key = normalize_identifier(model_name)
+        root, root_name = model_root(entry.path)
+        folder = root_name if root.lower().endswith(".semanticmodel") else path.parent.name
+        fallback = bool(
+            raw
+            and folder
+            and (
+                key in {"semanticmodel", "model"}
+                or counts[key] > 1
+                or Node.make_id(NodeType.SEMANTIC_MODEL, "", model_name) in existing_ids
+            )
+        )
+        if fallback:
+            model_name = folder
         model_key = normalize_identifier(model_name)
-        root, _ = model_root(entry.path)
         identity = [
             entry.repo_key,
             root
@@ -115,26 +159,36 @@ def parse_bim(
             else entry.path,
         ]
         model_id = Node.make_id(NodeType.SEMANTIC_MODEL, "", model_name)
+        scoped = by_scope.get(tuple(identity))
+        if scoped is not None and scoped.id != model_id:
+            warnings.append(
+                ParseWarning(
+                    file=entry.path,
+                    category="identity_collision",
+                    message=f"semantic models '{model_name}' in {entry.path} and '{scoped.name}' in "
+                    f"{scoped.source_file or identity[1]} share one model folder; use separate folders",
+                )
+            )
+            continue
         existing = graph.nodes.get(model_id)
-        if existing is not None and existing.metadata.get("source_identity") != identity:
+        if existing is not None and (
+            existing.metadata.get("source_identity") != identity or existing.source_file != entry.path
+        ):
             other_scope = existing.metadata.get("source_identity") or []
             other = existing.source_file or (
                 str(other_scope[1]) if len(other_scope) > 1 else "another source"
             )
             if other_scope and other_scope[0] != entry.repo_key:
                 other = f"{other_scope[0]}:{other}"
-            name_origin = (
-                f'the "name" in {entry.path}' if name_from_json else f"the file name of {entry.path}"
-            )
+            name_origin = f"folder of {entry.path}, JSON name '{raw}'" if fallback else entry.path
             warnings.append(
                 ParseWarning(
                     file=entry.path,
                     category="identity_collision",
                     message=(
                         f"semantic model '{model_name}' ({name_origin}) is also the name of the model "
-                        f"in {other}; not merged. Give each model its own name: a .bim file's model "
-                        'name is its top-level "name", or its file name when that is empty '
-                        "(the folder name is not used)"
+                        f"in {other} ('{existing.display_name or existing.name}'); not merged. "
+                        'Rename the folder or set a unique non-default top-level "name" in the .bim file.'
                     ),
                 )
             )
@@ -148,6 +202,7 @@ def parse_bim(
                 source_file=entry.path,
                 metadata={
                     "source_identity": identity,
+                    **({"bim_name": raw} if fallback else {}),
                     "repo_key": entry.repo_key,
                     "definition_hash": hashlib.sha256(
                         json.dumps(model, sort_keys=True).encode("utf-8")
@@ -156,6 +211,7 @@ def parse_bim(
             )
         )
 
+        by_scope[tuple(identity)] = model_node
         for table in _dict_entries(model.get("tables"), "model.tables", entry.path, warnings):
             table_name = table.get("name")
             if not table_name or not isinstance(table_name, str):
@@ -173,9 +229,12 @@ def parse_bim(
                 if column.get("name")
             ]
             table_desc = str(table.get("description") or "")
+            table_id = _member_id(graph, model_node, NodeType.PBI_TABLE, table_name, warnings)
+            if not table_id:
+                continue
             table_node = graph.add_node(
                 Node(
-                    id=Node.make_id(NodeType.PBI_TABLE, model_name, table_name),
+                    id=table_id,
                     node_type=NodeType.PBI_TABLE,
                     name=normalize_identifier(table_name),
                     schema_name=model_key,
@@ -265,9 +324,12 @@ def parse_bim(
                 measure_name = measure.get("name") or ""
                 if not measure_name or not isinstance(measure_name, str):
                     continue
+                measure_id = _member_id(graph, model_node, NodeType.MEASURE, measure_name, warnings)
+                if not measure_id:
+                    continue
                 measure_node = graph.add_node(
                     Node(
-                        id=Node.make_id(NodeType.MEASURE, model_name, measure_name),
+                        id=measure_id,
                         node_type=NodeType.MEASURE,
                         name=normalize_identifier(measure_name),
                         schema_name=model_key,

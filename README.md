@@ -826,13 +826,16 @@ Lineage identity and mapping safeguards: duplicate semantic-model names in disti
 source scopes raise `identity_collision` and stop generation publication. Each `.pbix`
 archive is its own source scope (repository and path): two archives with the same file
 name, or an archive beside a TMDL or `.bim` model of that name, collide rather than merge.
-A `.bim` file's model name is its top-level `name` (its file name when that is empty),
-not its folder, so two `.bim` files that keep a tool's default name such as `SemanticModel`
-collide; the `scan rejected:` line names both files. Give each model its own `name`.
+A `.bim` uses its top-level `name` (file stem when empty). For `Model`,
+`SemanticModel`, or a JSON name shared with another BIM or an already parsed TMDL
+model, it uses the containing folder when available (`Sales.SemanticModel` → `Sales`),
+keeping the original as `metadata.bim_name`. This can change model, table and measure
+IDs and page paths: review retained mapping decisions and authored intent after a
+change. Set unique non-default names for stable IDs across folder or scope changes.
+Remaining collisions stop publication; the rejection names both sources.
 An M expression's sources are the steps its final `in` expression depends on; an unused
-navigation, native query or `AnalysisServices.Database` step adds no source. Existing
-IDs, authored intent and committed mappings remain untouched pending an explicit
-scope-ID migration. Report `byPath` bindings require the exact repository/path
+navigation, native query or `AnalysisServices.Database` step adds no source. No automatic migration of authored intent or committed mappings
+between model IDs is attempted. Report `byPath` bindings require the exact repository/path
 scope. SQL/M partitions accumulate their observed dependencies; SQL set operations
 and CTAS retain every table dependency, with unsupported column lineage marked
 unresolved. Mapping decisions can carry a `source_signature` from `resolve`; a

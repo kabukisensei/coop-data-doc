@@ -462,6 +462,7 @@ def parse_pbir_definitions(
     Runs after the semantic-model parsers (so the model nodes exist to match) and
     before :func:`link_visual_bindings`. ``on_file`` (optional) ticks once per entry.
     """
+    catalogs = graph.catalog_models()
     warnings: list[ParseWarning] = []
     for entry in sorted(entries, key=lambda e: e.path):
         if on_file:
@@ -511,6 +512,11 @@ def parse_pbir_definitions(
             identity = model.metadata.get("source_identity") if model else None
             if identity != [entry.repo_key, declared_path]:
                 model = None
+        else:
+            model = catalogs.get(model_key)
+            if model is not None:
+                model_id = model.id
+                report.metadata["declared_model"] = model.name
         if model is not None:
             graph.add_edge(
                 Edge(
@@ -528,7 +534,7 @@ def parse_pbir_definitions(
             warnings.append(
                 ParseWarning(
                     file=entry.path,
-                    message=f"declared model '{declared}' is not among the loaded semantic models",
+                    message=f"declared model '{declared}' is missing or ambiguous among the loaded semantic models",
                     category="pbir_external_model",
                 )
             )
