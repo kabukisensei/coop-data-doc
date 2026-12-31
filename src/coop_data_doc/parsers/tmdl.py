@@ -775,11 +775,7 @@ def link_composite_models(graph: LineageGraph) -> list[ParseWarning]:
     target is flagged for diagnostics, never guessed.
     """
     warnings: list[ParseWarning] = []
-    models = {
-        node.name: node_id
-        for node_id, node in graph.nodes.items()
-        if node.node_type is NodeType.SEMANTIC_MODEL
-    }
+    models = {key: model.id for key, model in graph.catalog_models().items()}
     for node_id in sorted(graph.nodes):
         node = graph.nodes[node_id]
         if node.node_type is not NodeType.PBI_TABLE:
@@ -820,7 +816,7 @@ def link_composite_models(graph: LineageGraph) -> list[ParseWarning]:
                 warnings.append(
                     ParseWarning(
                         file=node.source_file,
-                        message=f"composite source of {node.name} ({target_name or '?'}) not among loaded models",
+                        message=f"composite source of {node.name} ({target_name or '?'}) missing or ambiguous among loaded models",
                         category="unresolved_partition_source",
                     )
                 )

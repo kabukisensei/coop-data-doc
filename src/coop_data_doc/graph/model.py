@@ -183,6 +183,18 @@ class LineageGraph(BaseModel):
 
     # -- construction -------------------------------------------------------
 
+    def catalog_models(self) -> dict[str, Node]:
+        """Unique connection names only. A BIM's folder is not its source catalog."""
+        models: dict[str, Node] = {}
+        ambiguous = set()
+        for node in self.nodes.values():
+            if node.node_type is NodeType.SEMANTIC_MODEL:
+                key = normalize_identifier(node.metadata.get("bim_name") or node.name)
+                if key in models:
+                    ambiguous.add(key)
+                models[key] = node
+        return {key: model for key, model in models.items() if key not in ambiguous}
+
     def add_node(self, node: Node) -> Node:
         """Add a node, merging into an existing node with the same id.
 
