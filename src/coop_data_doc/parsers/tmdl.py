@@ -214,6 +214,13 @@ def _consume_expression(lines: list[str], i: int, indent: int, first: str) -> tu
     # with spaces, as many spaces again as the header (a table child) has.
     header_indent = lines[i - 1][:indent] if i else ""
     property_depth = indent * 2 if header_indent and "\t" not in header_indent else indent + 1
+    # A tab-indented header can have its next level written with spaces.
+    # For an inline expression followed immediately by bare isHidden, use
+    # that first property indentation; do not promote deeper DAX variables.
+    if first and "\t" in header_indent and i < len(lines) and lines[i].strip().lower() == "ishidden":
+        prefix = lines[i][: _indent(lines[i])]
+        if prefix.startswith(header_indent) and not prefix[indent:].strip(" "):
+            property_depth = len(prefix)
     depth, mode = _scan_brackets(first, 0, "")
     while i < len(lines):
         nxt = lines[i]
@@ -391,6 +398,23 @@ def _mark_measure_tables(graph: LineageGraph, model_name: str) -> None:
             table.metadata.pop("measure_table", None)
 
 
+def _hidden_measure(lines: list[str], start: int, indent: int) -> bool:
+    """Inspect direct properties after the DAX body, not nested KPI or annotation text."""
+    property_indent = None
+    for i in range(start, len(lines)):
+        line = lines[i].strip()
+        if not line:
+            continue
+        depth = _indent(lines[i])
+        if depth <= indent:
+            break
+        if property_indent is None or depth < property_indent:
+            property_indent = depth
+        if depth == property_indent and (match := _IS_HIDDEN_RE.fullmatch(line)):
+            return (match.group(1) or "true").lower() == "true"
+    return False
+
+
 def parse_table_file(
     text: str, model_name: str, model_id: str, entry: FileEntry, graph: LineageGraph
 ) -> list[ParseWarning]:
@@ -540,6 +564,8 @@ def parse_table_file(
                     ),
                 )
             )
+            if _hidden_measure(lines, i, indent):
+                measure.metadata["hidden"] = True
             graph.add_edge(
                 Edge(
                     source_id=measure.id,

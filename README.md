@@ -810,6 +810,7 @@ on a page does *not* mean the object was verified to have no sources):
 | `external_source: true` | deliberately marked as living outside these repos — upstream ends here by design |
 | `columns_unresolved: true` | column list couldn't be derived (e.g. `SELECT *`) |
 | `pbix_model_opaque: true` | a .pbix model couldn't be extracted; lineage behind it is missing |
+| `hidden: true` | a measure marked `isHidden` in TMDL or BIM. Its page is labeled **Hidden in the model**; DAX and lineage stay visible. Omitted for other measures. |
 | `dax_refs_heuristic: true` | present on **every** measure — all DAX dependency extraction is heuristic. The discriminating signal is `unmatched_dax_refs` (bracket references that matched nothing) |
 
 **Editing**: agents may write inside `<!-- intent:begin -->…<!-- intent:end -->` blocks
