@@ -349,6 +349,8 @@ def parse_bim(
                         ),
                     )
                 )
+                if measure.get("isHidden") is True:
+                    measure_node.metadata["hidden"] = True
                 graph.add_edge(
                     Edge(
                         source_id=measure_node.id,

@@ -874,6 +874,11 @@ def render_node_page(
             if node.node_type is NodeType.PBI_TABLE and node.metadata.get("measure_table")
             else []
         ),
+        *(
+            ["**Hidden in the model**", ""]
+            if node.node_type is NodeType.MEASURE and node.metadata.get("hidden")
+            else []
+        ),
         # defining code right under the description: SQL for tables/views/procs,
         # DAX for measures — the first thing a reader wants on the page.
         *([_source_section(node), ""] if node.source_code else []),

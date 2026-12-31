@@ -2613,3 +2613,69 @@ def test_tmdl_measure_home_marker_does_not_depend_on_fragment_order(tmp_path):
         render_markdown(g, base / "docs", "Test")
         (page,) = (base / "docs" / "pbi_table").glob("*.md")
         assert ("Measure home table" in page.read_text(encoding="utf-8")) is is_home, name
+
+
+def test_tmdl_measure_visibility_only_uses_direct_properties(tmp_path):
+    from coop_data_doc.render.markdown import render_node_page
+
+    text = (
+        "table Fact\n"
+        "\tmeasure Base = 1\n"
+        "\t\tformatString: 0\n"
+        "\t\tISHidden: TRUE\n"
+        "\tmeasure Empty\n"
+        "\t\tisHidden\n"
+        "\tmeasure Visible = [Base]\n"
+        "\t\tisHidden: false\n"
+        "\tmeasure Nested = 2\n"
+        "\t\tannotation Note =\n"
+        "\t\t\tisHidden\n"
+        "\tmeasure Fenced = ```\n"
+        "\t\t/*\n"
+        "\t\tisHidden\n"
+        "\t\t*/ 3\n"
+        "\t\t```\n"
+        "\tcolumn Flag\n"
+        "\t\tisHidden\n"
+    )
+    for folder, source in [("tabs", text), ("spaces", text.expandtabs(4))]:
+        graph, warnings = _parse_one_tmdl_table(tmp_path / folder, "Sales", source)
+        assert not warnings
+        for name in ["base", "empty", "visible", "nested", "fenced"]:
+            measure = graph.nodes[f"measure:sales.{name}"]
+            hidden = name in {"base", "empty"}
+            assert measure.metadata.get("hidden") is (True if hidden else None)
+            page = render_node_page(graph, measure, tmp_path / "measure.md")
+            assert ("**Hidden in the model**" in page) == hidden
+        assert "measure:sales.base" in graph.upstream("measure:sales.visible")
+
+
+def test_bim_measure_visibility_uses_boolean_and_keeps_lineage(tmp_path):
+    from coop_data_doc.parsers.bim import parse_bim
+
+    measures = [
+        {"name": "Base", "expression": "1", "isHidden": True, "description": "helper"},
+        {"name": "Visible", "expression": "[Base]", "isHidden": False},
+        {"name": "Default", "expression": "2"},
+    ]
+    (tmp_path / "model.bim").write_text(
+        json.dumps({"name": "Sales", "model": {"tables": [{"name": "Fact", "measures": measures}]}})
+    )
+    config = Config(repos={"pbi": RepoConfig(path=str(tmp_path), include=["**/*.bim"])})
+    inventory, _ = crawl(config)
+    graph = LineageGraph()
+    assert not parse_bim(inventory.by_kind(FileKind.BIM), graph)
+    nodes = json.loads(to_json_str(graph))["nodes"]
+    assert nodes["measure:sales.base"]["metadata"]["hidden"] is True
+    for name in ("visible", "default"):
+        assert "hidden" not in nodes[f"measure:sales.{name}"]["metadata"]
+    assert "measure:sales.base" in graph.upstream("measure:sales.visible")
+
+
+def test_tmdl_mixed_indent_bare_hidden_before_format(tmp_path):
+    graph, _ = _parse_one_tmdl_table(
+        tmp_path, "Sales", "table T\n\tmeasure X = 1\n\t    isHidden\n\t    formatString: 0\n"
+    )
+    measure = graph.nodes["measure:sales.x"]
+    assert measure.metadata["dax"] == "1"
+    assert measure.metadata["hidden"] is True
