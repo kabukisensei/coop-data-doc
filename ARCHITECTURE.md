@@ -163,6 +163,19 @@ HTML so the portal works over `file://` with zero network: vendored
 iframe-worker shim (URL rewritten in the HTML), `font: false`,
 `use_directory_urls: false`.
 
+`render/lineage_view.py` writes the portal's Lineage page: the graph converted
+to the data shape of a vendored lineage screen (`templates/assets/lineage`,
+from pbi-doc-generator, MIT, its script unchanged) as one self-contained
+folder. The portal page frames that folder, so the screen's stylesheet and the
+Material theme never meet. Links are drawn from `Edge.flow()`; objects with a
+not-traced marker or a warning on their file are flagged and listed, never
+given an edge. `lineage-view` writes the same folder on its own with an edit
+marked: the seeds come from `--changed` names or from `graph.diff.impact_map`
+(the baseline modes of `impact`), the affected set from
+`LineageGraph.downstream`. A seed the graph no longer holds (an object removed
+since the baseline) is named, never drawn, and what it fed in the baseline is
+still counted as affected.
+
 **Human content survives regeneration.** Each page has a Business Intent
 block between `<!-- intent:begin/end -->` markers; the renderer carries the
 existing block forward verbatim. `check` copies the committed tree before
@@ -201,8 +214,8 @@ src/coop_data_doc/
 ├── cross_database.py  joins a three-part reference to the object a live source's snapshot documents (offline; files only)
 ├── live.py           `snapshot` — the only database-connected command: a live dev database's catalog written as source files (never imported by the pipeline)
 ├── upgrade.py        `upgrade` — the only networked command (PyPI/git); reports whether a newer release exists and prints the command to run (never self-updates)
-├── render/           markdown.py, paths.py, site.py (layer-grouped nav)
-└── templates/assets/ vendored iframe-worker + first-party doc-tree.js/nav-collapse.js + custom.css + brand/ defaults
+├── render/           markdown.py, paths.py, site.py (layer-grouped nav), lineage_view.py (clickable Lineage page)
+└── templates/assets/ vendored iframe-worker + first-party doc-tree.js/nav-collapse.js + custom.css + brand/ defaults + lineage/ (vendored lineage screen, MIT, with its licence)
 tasks/                original builder briefs — double as interface docs
 tests/                fixtures/repo_sql + fixtures/repo_pbi drive everything
 ```

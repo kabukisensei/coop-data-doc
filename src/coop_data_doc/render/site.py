@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from coop_data_doc.graph.model import EdgeType, LineageGraph, Node, NodeType, normalize_identifier
+from coop_data_doc.render.lineage_view import write_lineage_view
 from coop_data_doc.render.paths import slug
 
 _MAX_BRAND_BYTES = 8 * 1024 * 1024  # don't copy oversized logo/favicon files
@@ -112,6 +113,8 @@ _SHIM_URL_RE = re.compile(r'src="https://unpkg\.com/iframe-worker/shim"')
 
 # sibling of the docs dir — mkdocs refuses a config inside docs_dir
 CONFIG_NAME = ".coop-mkdocs.yml"
+# the Lineage screen's own folder inside the docs tree (and so inside the site)
+LINEAGE_VIEW_DIR = "lineage-view"
 
 
 def _page(node: Node, node_id: str) -> str:
@@ -242,7 +245,12 @@ def _nav_section(graph: LineageGraph) -> str:
     """Build a nav tree grouped by layer (Bronze/Silver/Gold) then object
     type, with Power BI and any unlayered objects as their own sections."""
     nodes = graph.nodes
-    lines = ["  - Overview: index.md", "  - Estate Map: estate_map.md", "  - Diagnostics: diagnostics.md"]
+    lines = [
+        "  - Overview: index.md",
+        "  - Estate Map: estate_map.md",
+        "  - Lineage: lineage.md",
+        "  - Diagnostics: diagnostics.md",
+    ]
 
     # layered SQL objects: Layer -> schema -> object type -> pages
     for layer, layer_title in _LAYER_NAV:
@@ -354,9 +362,15 @@ def write_mkdocs_config(
     graph: LineageGraph,
     branding=None,
     config_dir: Path | None = None,
+    issues: list[dict] | None = None,
 ) -> Path:
-    """Copy vendored assets into the docs tree and write the Material
-    config as a sibling of the docs dir; returns the config path.
+    """Copy vendored assets into the docs tree, write the Lineage page's
+    screen there, and write the Material config as a sibling of the docs
+    dir; returns the config path.
+
+    ``issues`` are the run's diagnostics (``diagnostics.json``'s ``issues``),
+    which the Lineage screen uses to flag what is not fully traced; without
+    them it shows only the markers stored in the graph, and says so.
     """
     docs_dir = Path(docs_dir).resolve()
     vendor_dir = docs_dir / _VENDOR_REL
@@ -367,6 +381,10 @@ def write_mkdocs_config(
     js_dir = docs_dir / "assets" / "javascripts"
     js_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(_VENDOR_SRC / "javascripts" / "estate-map.js", js_dir / "estate-map.js")
+    shutil.copyfile(_VENDOR_SRC / "javascripts" / "lineage-frame.js", js_dir / "lineage-frame.js")
+    # The Lineage page (lineage.md) frames this folder. mkdocs copies it into
+    # the site as it is; the object pages sit one level up from it.
+    write_lineage_view(docs_dir / LINEAGE_VIEW_DIR, graph, project_name, issues=issues, doc_base="../")
 
     css_dir = docs_dir / _CSS_REL
     css_dir.mkdir(parents=True, exist_ok=True)

@@ -220,6 +220,33 @@ source" tree** that walks a measure or gold table all the way down to its bronze
 **Unused measures** and **Unused tables and columns** roll-ups for cleanup, and reports nested under the model they draw
 from.
 
+The **Lineage** page in the sidebar is the whole estate as one clickable graph. Click an
+object and it shows what feeds it and what depends on it, with a search box and a link to
+each object's own page. Objects the docs could not fully trace (dynamic SQL, an unmapped
+or unrecognised source, a warning on their file) are marked with a question mark and
+listed under the graph with the reason, so a quiet graph is never read as "nothing
+depends on this".
+
+**What would this edit affect?** Before you change an object, ask for the same graph with
+the edit marked:
+
+```bash
+coop-data-doc lineage-view --changed dbo.fact_sales
+```
+
+It writes a folder (`lineage-view/` beside your docs folder, or `--out DIR`) whose
+`index.html` opens in any browser, no server needed. The object you named is marked as
+edited and everything downstream of it as affected, and the page opens with the count.
+It also says how many of the affected objects are not fully traced, and how many other
+untraced objects could depend on your edit without a link to show it: read those before
+deciding a change is safe. Name the object by id or by name; a name that fits several
+objects lists them and writes nothing. Name several objects to mark several edits, or use
+`--files tables/dbo.fact_sales.sql` to mark what a file defines, or `--baseline
+old-graph.json` / `--git main` to mark what differs from an earlier build. An object the
+earlier build had and this one does not (dropped or renamed) has no card to mark, so the
+page names it where it opens and counts everything that took its data from it as
+affected.
+
 **Step 5 (recommended) — commit everything.** One command at a time:
 
 ```bash
@@ -634,6 +661,7 @@ Beyond the commands above, the CLI exposes a non-interactive surface for agents 
 | --- | --- |
 | `coop-data-doc folders` | list each repo's top-level folders + whether they're documented (JSON, with a per-repo `mode` of `allowlist`/`legacy`) |
 | `coop-data-doc set-folders --repo KEY --include A,B` | set which top-level folders a repo documents (writes folder-scoped include globs; the non-interactive twin of the wizard's checkbox) |
+| `coop-data-doc lineage-view [--changed OBJECT ...] [--out DIR]` | write the clickable lineage page as a folder of its own, from the built `graph.json`. With `--changed`, the named objects are marked as edited and everything downstream of them as affected; also takes `--files`, `--baseline` and `--git` as `impact` does. Prints a JSON summary |
 | `coop-data-doc lineage OBJECT [--depth N] [--column COL]` | print one object's lineage from the built `graph.json` (JSON), with `loaded_by`: the Power BI tables whose partition names the object, even when the SQL side is not documented; `--column` traces one column back to its source columns through views, procs and triggers |
 | `coop-data-doc show-config` | print the current config as JSON (the shape `config-set` accepts) |
 | `coop-data-doc config-set --from-json -` | apply a JSON patch to `coop-data-doc.yml` non-interactively; arbitrary repo keys are supported, `{"repos":{}}` selects discovery mode, and a repo value of `null` removes that repo |
@@ -854,6 +882,12 @@ The package vendors `iframe-worker` 1.0.4 (MIT) so generated sites search over
 (collapsible lineage trees) and `nav-collapse.js` (desktop sidebar-collapse
 toggle) — hand-rolled rather than vendored to stay within the no-CDN rule. See
 `src/coop_data_doc/templates/assets/README.md` for provenance.
+
+The Lineage page's screen is the lineage screen of
+[pbi-doc-generator](https://github.com/djrien-ai/pbi-doc-generator) (MIT, Copyright (c)
+2024-2026 Rien Scheerlinck): its script unchanged, and the part of its stylesheet the
+screen uses. The licence notice is `templates/assets/lineage/LICENSE-pbi-doc-generator.txt`
+and is copied next to the screen's files in every site built.
 
 ## Development
 

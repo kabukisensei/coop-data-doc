@@ -83,3 +83,34 @@ def test_export_csvs_twice_byte_identical(tmp_path: Path):
 
     for relative in csv_keys:
         assert out_a[relative] == out_b[relative], f"CSV non-deterministic: {relative}"
+
+
+def test_lineage_page_twice_byte_identical(tmp_path: Path):
+    """The portal's Lineage page: the wrapper page with the docs, and the
+    screen's own folder in the docs tree and in the built site, are the same
+    bytes from two builds in two places. LF only."""
+    import pytest
+
+    pytest.importorskip("mkdocs")
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    setup_workspace(ws_a)
+    setup_workspace(ws_b)
+    assert run(["build", "--non-interactive"], ws_a).exit_code == 0
+    assert run(["build", "--non-interactive"], ws_b).exit_code == 0
+    for folder in ("data-docs/lineage-view", "site/lineage-view"):
+        view_a = tree_bytes(ws_a / folder)
+        view_b = tree_bytes(ws_b / folder)
+        assert "index.html" in view_a and len(view_a) == 6, folder
+        assert view_a == view_b, f"non-deterministic: {folder}"
+        assert not any(b"\r" in content for content in view_a.values()), folder
+    assert tree_bytes(ws_a / "site" / "lineage-view") == tree_bytes(ws_a / "data-docs" / "lineage-view")
+    assert (ws_a / "data-docs" / "lineage.md").read_bytes() == (
+        ws_b / "data-docs" / "lineage.md"
+    ).read_bytes()
+    assert (ws_a / "site" / "lineage.html").read_bytes() == (ws_b / "site" / "lineage.html").read_bytes()
+    # building again over the first output changes nothing
+    assert run(["build", "--non-interactive"], ws_a).exit_code == 0
+    assert tree_bytes(ws_a / "data-docs" / "lineage-view") == view_b

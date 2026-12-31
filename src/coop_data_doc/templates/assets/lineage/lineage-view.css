@@ -1,0 +1,82 @@
+/* coop-data-doc: the Lineage page around the vendored screen. Uses the theme
+   variables lineage_widget.css defines; loaded after it. */
+body { padding: 14px 16px 28px; }
+.lv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 10px;
+}
+.lv-head h1 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.lv-embedded body { padding: 8px; }
+.lv-embedded .lv-head { display: none; }
+
+.lv-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.lv-banner p { margin: 0 0 4px; }
+.lv-banner p:last-child { margin-bottom: 0; color: var(--fg-muted); }
+.lv-q { color: var(--bad); font-weight: 700; }
+
+/* The screen is 610px tall upstream and stacks its three panes below 1100px.
+   Here it fills the window, and keeps the three panes down to 760px (inside
+   the portal the frame is often narrower than 1100px). */
+@media screen and (min-width: 761px) {
+  .lineage-app { height: 78vh; min-height: 520px; }
+}
+@media screen and (min-width: 761px) and (max-width: 1100px) {
+  .lineage-app { grid-template-columns: 190px minmax(0, 1fr) 240px; }
+}
+@media screen and (max-width: 760px) {
+  .lin-nav-list { max-height: 40vh; }
+}
+
+/* not fully traced: a dashed edge and a question mark, on cards, in the side
+   list and on the chips */
+.lin-node.lv-untraced { border-style: dashed; }
+.lin-node.lv-untraced:not(.is-focus) { border-color: var(--bad); }
+.lin-node.lv-untraced .n-title::after,
+.lin-nav-item.lv-untraced > span::after,
+.dep-chip.lv-untraced::after {
+  content: " ?";
+  color: var(--bad);
+  font-weight: 700;
+}
+
+/* an edit: the edited card stands out, each affected card carries a bar on
+   its right edge (the left edge is the screen's own upstream/downstream bar) */
+.lin-node.lv-edited { box-shadow: 0 0 0 3px var(--warn); }
+.lin-node.lv-affected { border-right: 5px solid var(--warn); }
+.lin-nav-item.lv-edited > span,
+.lin-nav-item.lv-affected > span { color: var(--warn); }
+.lv-impact { border-color: var(--warn); }
+
+/* the lists under the graph */
+.lv-list {
+  margin-top: 12px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.lv-list summary { cursor: pointer; font-weight: 650; }
+.lv-list p { margin: 6px 0; color: var(--fg-muted); font-size: 12.5px; }
+.lv-list ul { margin: 6px 0 4px; padding-left: 18px; }
+.lv-list li { margin: 5px 0; overflow-wrap: anywhere; }
+.lv-list .lv-why { margin: 2px 0 0; color: var(--fg-muted); font-size: 12.5px; }
+.lv-kind { color: var(--fg-muted); font-size: 12px; }
+.lv-tag {
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+}
+button.dep-chip { cursor: pointer; }
