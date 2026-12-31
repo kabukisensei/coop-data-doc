@@ -213,3 +213,14 @@
 .estate-node:hover {
   opacity: 0.8;
 }
+
+/* Lineage page: the clickable lineage screen sits in a frame, so its own
+   stylesheet and this theme's never meet. Give the frame the page's height. */
+.md-typeset iframe.coop-lineage-frame {
+  display: block;
+  width: 100%;
+  height: 86vh;
+  min-height: 34rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.4rem;
+}
