@@ -471,6 +471,9 @@ coop-data-doc snapshot --if-older-than 7 --build   # the same, at most once a we
   snapshot (it keeps a `.coop-data-doc-snapshot.json` there), deletes only files it
   wrote, and refuses a folder holding anything else. A failed read leaves last week's
   snapshot as it was.
+- **Concurrent snapshots:** keep the empty `.coop-data-doc-snapshot.lock` in the folder.
+  A second writer fails while the first holds the OS lock; retry after it finishes.
+  Use a filesystem that supports file locks.
 - **The dependency check:** the snapshot's `Dependencies.json` is used automatically
   (no `catalog_dependencies` entry needed). A platform that does not list dependencies
   only loses that cross-check.

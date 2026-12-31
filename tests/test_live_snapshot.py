@@ -6,6 +6,7 @@ the unchanged pipeline (nodes, columns, edges), a snapshot is all or nothing, it
 only ever deletes its own files, it refuses anything that is not a dev source or
 not its own folder, and the pipeline never loads the database code."""
 
+import contextlib
 import json
 import os
 import subprocess
@@ -171,6 +172,7 @@ def test_snapshot_writes_one_file_per_object_and_the_pipeline_reads_them(tmp_pat
     assert all(sql.lstrip().upper().startswith("SELECT") for sql in conn.executed)
     assert sorted(tree(folder)) == [
         ".coop-data-doc-snapshot.json",
+        ".coop-data-doc-snapshot.lock",
         "Dependencies.json",
         "Functions/dbo.fn_region.sql",
         "Stored Procedures/dbo.usp_load_customers.sql",
@@ -255,6 +257,7 @@ def test_dropped_object_loses_its_file_and_changed_object_is_rewritten(tmp_path:
     assert (result.written, result.removed) == (2, 2)  # the view + Dependencies.json; proc + function gone
     assert sorted(tree(folder)) == [
         ".coop-data-doc-snapshot.json",
+        ".coop-data-doc-snapshot.lock",
         "Dependencies.json",
         "Tables/silver.customers.sql",
         "Views/sales.dim_customer.sql",
@@ -724,6 +727,7 @@ def test_an_object_renamed_only_in_case_leaves_one_file(monkeypatch, case_sensit
     not be deleted."""
     monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
     files = MemoryFiles(case_sensitive)
+    monkeypatch.setattr(live, "_writer_lock", lambda *_: contextlib.nullcontext())
     folder = MemoryPath(files)
 
     def snapshot(table: str, view: str) -> live.SnapshotResult:
@@ -846,6 +850,7 @@ def test_a_rename_only_the_filesystem_calls_a_case_change_keeps_the_current_file
     monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
     assert "S".lower() != LONG_S.lower() and "S".casefold() == LONG_S.casefold()
     files = MemoryFiles(case_sensitive)
+    monkeypatch.setattr(live, "_writer_lock", lambda *_: contextlib.nullcontext())
     folder = MemoryPath(files)
     old, new = "Tables/dbo.S.sql", f"Tables/dbo.{LONG_S}.sql"
 
@@ -2106,6 +2111,7 @@ def test_a_filesystem_without_inode_numbers_still_removes_a_dropped_file(monkeyp
 
     monkeypatch.setattr(MemoryPath, "stat", no_inode)
     files = MemoryFiles(case_sensitive)
+    monkeypatch.setattr(live, "_writer_lock", lambda *_: contextlib.nullcontext())
     folder = MemoryPath(files)
 
     def snapshot(catalog: live.Catalog) -> live.SnapshotResult:
@@ -2142,6 +2148,7 @@ def test_a_current_file_whose_stat_has_no_inode_is_not_unlinked_under_its_old_sp
     files: the current file stays."""
     monkeypatch.setattr(live, "atomic_write_text", lambda path, text: path.write_text(text))
     files = MemoryFiles(case_sensitive=False)
+    monkeypatch.setattr(live, "_writer_lock", lambda *_: contextlib.nullcontext())
     folder = MemoryPath(files)
 
     def snapshot(table: str, view: str) -> live.SnapshotResult:
@@ -2162,3 +2169,39 @@ def test_a_current_file_whose_stat_has_no_inode_is_not_unlinked_under_its_old_sp
     assert (folder / "Tables/dbo.widget.sql").read_text() == (
         "CREATE TABLE [dbo].[widget] (\n    [id] int NOT NULL\n);\n"
     )
+
+
+def test_snapshot_excludes_other_process_until_final_replace(tmp_path, monkeypatch):
+    folder = tmp_path / "warehouse"
+    original = live.atomic_write_text
+    monkeypatch.setattr(live, "time", SimpleNamespace(time_ns=lambda: 10))
+    child = """
+from coop_data_doc import live
+from pathlib import Path
+from datetime import datetime, timezone
+import sys
+live.time.time_ns = lambda: 1
+source = live.LiveSource(server='example', database='Dev', repo='warehouse')
+try:
+    live.write_snapshot('dev_wh', source, Path(sys.argv[1]), live.Catalog(), datetime.now(timezone.utc))
+except live.LiveError as exc:
+    assert 'lock' in str(exc), exc
+    print('busy')
+else:
+    print('written')
+"""
+
+    def attempt():
+        return subprocess.check_output(
+            [sys.executable, "-c", child, str(folder)], text=True, timeout=30
+        ).strip()
+
+    def replace(path, text):
+        if path.name == live.MANIFEST and json.loads(text)["taken_at"]:
+            assert attempt() == "busy"
+        original(path, text)
+
+    monkeypatch.setattr(live, "atomic_write_text", replace)
+    live.write_snapshot("dev_wh", load_source(), folder, live.Catalog(), NOW)
+    assert attempt() == "written"
+    assert live.read_manifest(folder)["generation"] == 13

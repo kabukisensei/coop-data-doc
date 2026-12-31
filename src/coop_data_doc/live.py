@@ -53,6 +53,7 @@ from coop_data_doc.coverage import snapshot_is_of
 MANIFEST = ".coop-data-doc-snapshot.json"
 DEPENDENCIES_FILE = "Dependencies.json"
 MANIFEST_VERSION = 1
+WRITER_LOCK = ".coop-data-doc-snapshot.lock"
 SNAPSHOT_ENVIRONMENTS = frozenset({"dev", "development"})
 
 SQL_COPT_SS_ACCESS_TOKEN = 1256
@@ -691,7 +692,8 @@ def _foreign_entries(folder: Path, manifest: dict[str, Any] | None) -> list[str]
         folder_name.lower() for folder_name, _ in _TYPES.values()
     }
     if manifest is None:
-        return sorted(entry.name for entry in folder.iterdir())
+        ours = set()
+    ours.add(WRITER_LOCK)
     return sorted(entry.name for entry in folder.iterdir() if entry.name.lower() not in ours)
 
 
@@ -707,6 +709,46 @@ def _safe_target(folder: Path, relative: str) -> Path | None:
     return target
 
 
+def _validate_folder(folder: Path, source: LiveSource, previous: dict[str, Any] | None) -> None:
+    foreign = _foreign_entries(folder, previous)
+    if foreign:
+        raise LiveError(
+            f"{folder} is not an empty folder or an earlier snapshot (found: {', '.join(foreign[:5])}"
+            f"{', ...' if len(foreign) > 5 else ''}). A snapshot only writes into a folder of its own; "
+            f"point repos.{source.repo}.path at a new folder."
+        )
+
+
+@contextlib.contextmanager
+def _writer_lock(folder: Path, source: LiveSource):
+    # Never unlink the lock: two handles to different files would not contend.
+    # Closing the descriptor releases the OS lock even on process termination.
+    path = folder / WRITER_LOCK
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            # Do not leave a lock file in a foreign folder. This preflight read
+            # is never used to choose a generation or decide which files to delete.
+            _validate_folder(folder, source, read_manifest(folder))
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size)):
+            raise LiveError(f"Invalid snapshot lock file: {path}")
+        with path.open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+    except OSError as exc:
+        raise LiveError(
+            f"Cannot lock snapshot folder {folder}; retry after other writers finish: {exc}"
+        ) from exc
+
+
 def write_snapshot(
     name: str, source: LiveSource, folder: Path, catalog: Catalog, now: datetime
 ) -> SnapshotResult:
@@ -717,20 +759,20 @@ def write_snapshot(
     counts as never taken (so it is retried, not trusted), and still knows which old
     files to remove. Files follow, then removals, then the finished manifest. Both
     manifests carry a ``generation`` of their own (``next_generation``)."""
+    with _writer_lock(folder, source):
+        return _write_locked(name, source, folder, catalog, now)
+
+
+def _write_locked(
+    name: str, source: LiveSource, folder: Path, catalog: Catalog, now: datetime
+) -> SnapshotResult:
     previous = read_manifest(folder)
-    foreign = _foreign_entries(folder, previous)
-    if foreign:
-        raise LiveError(
-            f"{folder} is not an empty folder or an earlier snapshot (found: {', '.join(foreign[:5])}"
-            f"{', ...' if len(foreign) > 5 else ''}). A snapshot only writes into a folder of its own; "
-            f"point repos.{source.repo}.path at a new folder."
-        )
+    _validate_folder(folder, source, previous)
     files, report = render(catalog)
     if catalog.dependencies is not None:
         files[DEPENDENCIES_FILE] = dependencies_text(catalog.dependencies)
     old_files = [f for f in (previous or {}).get("files", []) if isinstance(f, str)]
     try:
-        folder.mkdir(parents=True, exist_ok=True)
         pending = {
             "version": MANIFEST_VERSION,
             "generation": next_generation(previous),
@@ -756,7 +798,7 @@ def write_snapshot(
             if relative in files:
                 continue
             target = _safe_target(folder, relative)
-            if target is None or not target.is_file():
+            if target is None or target.name.lower() == WRITER_LOCK or not target.is_file():
                 continue
             # An object renamed only in case: where the filesystem ignores case the old
             # spelling is the file just written, and stays. Where it does not, the old
