@@ -247,6 +247,16 @@ earlier build had and this one does not (dropped or renamed) has no card to mark
 page names it where it opens and counts everything that took its data from it as
 affected.
 
+In either Lineage screen, expand **Trace a SQL column upstream**. Pick a table or
+view and a column. Each row reads `output ← input`; procedure and trigger writers
+are named along the way. **Show in graph** focuses that source without changing
+impact. A declared table column is evidence of its definition, not proof of the
+origin of its data. Unresolved, ambiguous and missing mappings stay unknown;
+Power BI columns and downstream column impact are not inferred. An `INSERT`
+without a destination column list does not prove the mapping: SQL uses writable
+column order, not SELECT aliases. Rebuild older graphs to trace procedure and
+trigger mappings; their saved data cannot distinguish guessed targets.
+
 **Step 5 (recommended) — commit everything.** One command at a time:
 
 ```bash
@@ -279,6 +289,18 @@ coop-data-doc update     # the same thing, no menu
 Pages for new objects appear, changed objects update, and pages for deleted objects
 are removed. Notes you've written in [Business Intent](#adding-your-own-notes-to-the-docs)
 blocks are preserved. Re-running is always safe.
+
+### Review a saved schema comparison offline
+
+Use `coop-schema-compare compare ./proposed ./current --destructive commented --json` and save **stdout** as `compare.json`. Keep reports outside both folders. Scan each side with its own Data Doc config and output directory. Only after verifying each graph was built from that exact revision and has one SQL repo with no identity collisions, run:
+
+```bash
+coop-data-doc compare-impact compare.json --source proposed.yml sql --target current.yml sql --attest-inputs --out review
+```
+
+`sql` is the repo key in each config. The command checks folder names but cannot prove freshness; `--attest-inputs` is your confirmation. It reads saved files only, never runs SQL or installs Schema Compare. Omit `--out` for JSON alone. Otherwise use a **new** folder outside all source and output folders; open `review/source/index.html` or `review/target/index.html`.
+
+Adds use the source graph, drops the target, and alters require both. JSON gives change indexes, per-side IDs and downstream `sides.*.impacts`, plus coverage and untraced objects. Empty lists never prove zero impact. Exit 0 means the changes were mapped, not that the deployment is safe; 2 with JSON means unresolved changes were withheld. Invalid, partial or unsupported comparisons are refused (1). Only SQL folder comparisons are supported, not live catalogs or schema-level changes.
 
 ## The config file, explained
 

@@ -74,7 +74,8 @@ if TYPE_CHECKING:
 # bump drops pathless v1 entries instead of carrying them as dead weight.
 # v4: a proc stubbed by an earlier EXEC now caches its own DML column lineage
 # (issue #71); the bump drops v3 entries that were recorded without it.
-CACHE_VERSION = 4
+# v5: invalidate guesses based on implicit INSERT projection names.
+CACHE_VERSION = 5
 
 
 class ParseCacheEntry(BaseModel):
