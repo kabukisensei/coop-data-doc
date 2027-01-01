@@ -28,7 +28,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from coop_data_doc.graph.model import LineageGraph, Node, NodeType
+from coop_data_doc.graph.column_trace import SQL_OBJECTS, ColumnIndex
+from coop_data_doc.graph.model import LineageGraph, Node, NodeType, normalize_identifier
 from coop_data_doc.render.paths import slug
 
 ASSET_DIR = Path(__file__).resolve().parent.parent / "templates" / "assets" / "lineage"
@@ -226,6 +227,26 @@ def _impact_focus(
     return None
 
 
+def _column_data(graph: LineageGraph, index: ColumnIndex, node: Node, warned: bool) -> dict:
+    """Store direct links only. Declared does not mean a verified estate origin."""
+    steps = index.steps(node)
+    columns = {normalize_identifier(c.name): c.name for c in node.columns}
+    partial = warned or bool(node.metadata.get("columns_unresolved"))
+    return {
+        "name": node.qualified_display,
+        "partial": partial,
+        "columns": {key: columns.get(key, key) for key in sorted(columns.keys() | steps.keys())},
+        "base": bool(
+            node.source_file
+            and node.node_type != NodeType.VIEW
+            and not partial
+            and not graph.upstream(node.id, depth=1)
+            and not steps
+        ),
+        "steps": {key: [vars(source) for source in sources] for key, sources in steps.items()},
+    }
+
+
 def view_data(
     graph: LineageGraph,
     *,
@@ -274,6 +295,7 @@ def view_data(
         degree[up] = degree.get(up, 0) + 1
         degree[down] = degree.get(down, 0) + 1
 
+    column_index = ColumnIndex(graph)
     nodes = []
     for node_id in order:
         node = graph.nodes[node_id]
@@ -306,6 +328,11 @@ def view_data(
     data = {
         "layers": [{"id": value, "label": _LAYER_LABEL.get(value, _kind_words(value))} for value in types],
         "nodes": nodes,
+        "sqlColumns": {
+            nid: _column_data(graph, column_index, graph.nodes[nid], nid in reasons)
+            for nid in order
+            if graph.nodes[nid].node_type in SQL_OBJECTS
+        },
         "edges": [{"from": up, "to": down} for up, down in links],
         "defaultFocus": _impact_focus(order, links, changed, affected)
         or _default_focus(graph, order, degree),
@@ -427,6 +454,20 @@ def _banner(data: dict) -> str:
                 f"{_plural(untraced, 'object is', 'objects are')} not fully traced (marked "
                 '<span class="lv-q">?</span>, listed under the graph): links to or from them may be missing.'
             )
+    if comparison := data.get("comparison"):
+        side = comparison["side"]
+        other = "target" if side == "source" else "source"
+        actions = comparison["actions"]
+        counts = ", ".join(
+            f"{list(actions.values()).count(action)} {action}" for action in ("add", "alter", "drop")
+        )
+        lines.insert(
+            0,
+            f"<b>Comparison: {_esc(side)}</b> · {_esc(counts)}. "
+            f"Coverage: {_esc(comparison['coverage'])}. "
+            f"Unresolved changes across both sides: {_esc(comparison['unresolved'])}. "
+            f'Observed links only; inputs attested by caller. <a href="../{other}/index.html">View {other}</a>',
+        )
     if unattached:
         lines.append(
             f"{_plural(unattached, 'diagnostic names', 'diagnostics name')} no single object "
@@ -577,6 +618,13 @@ _PAGE = """\
 <button type="button" class="lin-btn" id="lvTheme">Light / dark</button>
 </header>
 <div class="{banner_class}">{banner}</div>
+<details class="lv-banner lv-columns" id="lvColumns" hidden>
+<summary>Trace a SQL column upstream</summary>
+<label>Object <select id="lvObject"></select></label>
+<label>Column <select id="lvColumn"></select></label>
+<p>Only documented SQL mappings are shown. Missing links do not prove there are no sources.</p>
+<ol id="lvTrace" aria-live="polite"></ol>
+</details>
 <div class="lin-not-found-note" id="lineageNotFoundNote"></div>
 <div class="lineage-app" data-lineage-id="{data_id}"></div>
 {lists}
@@ -617,6 +665,7 @@ def write_lineage_view(
     *,
     issues: list[dict] | None = None,
     doc_base: str | None = None,
+    comparison: dict | None = None,
     impact: Impact | None = None,
 ) -> dict:
     """Write the page and the screen's files into ``out_dir``; returns the
@@ -631,6 +680,8 @@ def write_lineage_view(
     for name in ASSET_NAMES:
         (assets / name).write_bytes((ASSET_DIR / name).read_bytes().replace(b"\r\n", b"\n"))
     data = view_data(graph, issues=issues, doc_base=doc_base, impact=impact)
+    if comparison is not None:
+        data["comparison"] = comparison
     (out_dir / "index.html").write_text(render_page(data, project_name), encoding="utf-8", newline="\n")
     return data
 

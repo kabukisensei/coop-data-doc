@@ -46,6 +46,7 @@ from coop_data_doc.folders import (
     split_excludes,
     top_level_folders,
 )
+from coop_data_doc.graph.column_trace import source_columns
 from coop_data_doc.graph.model import LineageGraph, NodeType, normalize_identifier
 from coop_data_doc.graph.serialize import to_json_file
 from coop_data_doc.layering import assign_layers, prune_schemas
@@ -1231,59 +1232,12 @@ def lineage(object_name: str, column_name: str | None, config_path: str | None, 
     node = graph.nodes[nid]
 
     if column_name:
-        col_name_norm = normalize_identifier(column_name)
-        visited_cols = set()
-        frontier = [(nid, col_name_norm)]
-        traced_sources = set()
-
-        while frontier:
-            curr_nid, curr_col = frontier.pop(0)
-            if (curr_nid, curr_col) in visited_cols:
-                continue
-            visited_cols.add((curr_nid, curr_col))
-
-            curr_node = graph.nodes.get(curr_nid)
-            if not curr_node:
-                continue
-
-            col_lineage = curr_node.metadata.get("column_lineage", {})
-            sources = col_lineage.get(curr_col)
-
-            if not sources:
-                # A table has no column_lineage of its own: the procs/triggers that
-                # load it do. Union every writer's mapping (#78), never the first.
-                sources = graph.dml_column_sources(curr_nid, curr_col) or None
-
-            if sources:
-                upstreams = graph.upstream(curr_nid, depth=2)
-                for source_str in sources:
-                    parts = source_str.rsplit(".", 1)
-                    if len(parts) != 2:
-                        continue
-                    src_obj, src_col = parts
-
-                    matched_up = None
-                    for up_id in upstreams:
-                        up_node = graph.nodes.get(up_id)
-                        if not up_node:
-                            continue
-                        if up_node.qualified_display.lower() == src_obj or up_node.name.lower() == src_obj:
-                            matched_up = up_id
-                            break
-
-                    if matched_up:
-                        frontier.append((matched_up, src_col))
-                    else:
-                        traced_sources.add(f"{src_obj}.{src_col} (unresolved node)")
-            else:
-                traced_sources.add(f"{curr_node.qualified_display}.{curr_col}")
-
         click.echo(
             json.dumps(
                 {
                     "object": _node_ref(graph, nid),
                     "column": column_name,
-                    "source_columns": sorted(traced_sources),
+                    "source_columns": source_columns(graph, nid, column_name),
                     "evidence": evidence_summary(graph, node),
                 },
                 indent=2,
@@ -2241,6 +2195,57 @@ def _lineage_view_out_dir(config: Config, out_dir_str: str | None) -> Path:
             "It is left as it is: give another folder with --out."
         )
     return out_dir
+
+
+@cli.command("compare-impact")
+@click.argument("report", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option(
+    "--source",
+    nargs=2,
+    required=True,
+    metavar="CONFIG REPO",
+    help="Source config and SQL repo key (adds and alterations).",
+)
+@click.option(
+    "--target",
+    nargs=2,
+    required=True,
+    metavar="CONFIG REPO",
+    help="Target config and SQL repo key (drops and alterations).",
+)
+@click.option(
+    "--attest-inputs",
+    is_flag=True,
+    help="Confirm each graph is fresh for that exact comparison side and has one collision-free SQL repo.",
+)
+@click.option("--out", type=click.Path(path_type=Path), help="New folder for separate source/target viewers.")
+def compare_impact_command(report, source, target, attest_inputs, out):
+    """Trace saved folder-to-folder comparison JSON through two offline graphs."""
+    from coop_data_doc.compare_impact import compare_impact
+
+    if not attest_inputs:
+        raise click.UsageError(
+            "Verify both graphs match the comparison inputs and each has one collision-free SQL repo before using --attest-inputs."
+        )
+    inputs = {}
+    for label, (path, repo) in [("source", source), ("target", target)]:
+        if not path.strip():
+            raise click.UsageError("Both config paths must be explicit.")
+        config = _load_config(path)
+        inputs[label] = (config, repo)
+        if out is not None:
+            if out.exists() or out.is_symlink():
+                raise click.ClickException("--out must be a new folder.")
+            _lineage_view_out_dir(config, str(out))
+    try:
+        result = compare_impact(report, inputs, attested=attest_inputs, out=out.resolve() if out else None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise click.ClickException(
+            "Cannot read complete SQL folder comparison or distinct side graphs. Check JSON, repo keys and output permissions."
+        ) from None
+    click.echo(json.dumps(result, indent=2, sort_keys=True))
+    if result["unresolved"]:
+        sys.exit(2)
 
 
 @cli.command("lineage-view")

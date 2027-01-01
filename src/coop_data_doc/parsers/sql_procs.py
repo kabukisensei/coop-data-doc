@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable
 
 import sqlglot
@@ -188,23 +189,27 @@ def _extract_statement(statement: exp.Expression, dialect: str) -> tuple[Stateme
             if ctes is not None and not select.args.get(_WITH_ARG):
                 select = select.copy()
                 select.set(_WITH_ARG, ctes.copy())
-            col_lineage = extract_column_lineage(select, dialect)
-            if col_lineage:
-                target_cols = []
-                if isinstance(statement.this, exp.Schema):
-                    target_cols = [normalize_identifier(e.name) for e in statement.this.expressions]
-                if target_cols and len(target_cols) == len(select.expressions):
-                    # explicit column list: map the SELECT's columns to it by position
-                    mapped = {}
-                    for target_col, src_expr in zip(target_cols, select.expressions):
-                        src_name = normalize_identifier(src_expr.alias_or_name or "")
-                        if src_name in col_lineage:
-                            mapped[target_col] = col_lineage[src_name]
+            # INSERT without a destination list binds by writable ordinal, not
+            # SELECT name. This per-file parser cannot prove that ordering.
+            # Even with a list, stars and repeated projection names make the
+            # name-keyed extractor unsafe for positional remapping.
+            if isinstance(statement.this, exp.Schema):
+                targets = [normalize_identifier(e.name) for e in statement.this.expressions]
+                names = [normalize_identifier(e.alias_or_name or "") for e in select.expressions]
+                if (
+                    targets
+                    and len(targets) == len(names) == len(set(targets))
+                    and not any(e.is_star for e in select.expressions)
+                ):
+                    sources = extract_column_lineage(select, dialect)
+                    unique = {name for name, count in Counter(names).items() if count == 1}
+                    mapped = {
+                        target_col: sources[name]
+                        for target_col, name in zip(targets, names)
+                        if name in unique and name in sources
+                    }
                     if mapped:
                         lineage.dml_column_lineage[table_parts(target)] = mapped
-                elif not target_cols:
-                    # no column list: the SELECT's aliases are the target columns
-                    lineage.dml_column_lineage[table_parts(target)] = col_lineage
 
     elif isinstance(statement, exp.Merge):
         target = statement.this
@@ -278,6 +283,8 @@ def _extract_statement(statement: exp.Expression, dialect: str) -> tuple[Stateme
 def _merge_dml_lineage(node: Node, table_id: str, mapping: dict[str, list[str]]) -> None:
     """Merge one DML target's column mapping into ``node``'s metadata, unioning
     source columns for a target column already mapped by an earlier statement."""
+    # A serialized pre-fix graph cannot distinguish implicit INSERT guesses.
+    node.metadata["dml_targets_verified"] = True
     target_lineage = node.metadata.setdefault("dml_column_lineage", {}).setdefault(table_id, {})
     for col, sources in mapping.items():
         if col not in target_lineage:

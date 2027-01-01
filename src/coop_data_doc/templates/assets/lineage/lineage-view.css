@@ -80,3 +80,12 @@ body { padding: 14px 16px 28px; }
   font-weight: 600;
 }
 button.dep-chip { cursor: pointer; }
+
+.lv-columns summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+.lv-columns label { display: inline-grid; gap: 4px; margin: 10px 12px 8px 0; max-width: 100%; }
+.lv-columns select {
+  min-width: 0; max-width: 100%; padding: 6px 8px;
+  color: var(--fg); background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px;
+}
+.lv-columns ol { margin: 8px 0 0; max-height: 35vh; overflow: auto; padding-left: 26px; }
+.lv-columns li { padding: 4px; overflow-wrap: anywhere; }
