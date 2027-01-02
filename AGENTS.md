@@ -79,6 +79,11 @@ All commands exit with these codes:
 
 ### Commands
 
+- **`coop-data-doc compare-impact REPORT --source CONFIG REPO --target CONFIG REPO --attest-inputs [--out DIR]`** reads a complete saved Schema Compare SQL-folder report and two separately built graphs. `REPO` is a config key. Attestation confirms each graph is fresh for that exact side and has one collision-free SQL repo; matching folder names alone cannot prove this. Adds use source, drops target, and alters require both. Optional `--out` writes linked `source/index.html` and `target/index.html` viewers in a new directory outside both sides’ sources and outputs.
+  - stdout JSON: `matches` and `unresolved` use zero-based change indexes. Check `evidence` and each side’s `impacts`, `untraced`, `unattached` and `diagnostics` under `sides`. Exit `0` means mapped, not safe. Exit `2` with JSON withholds unresolved changes. Invalid or incomplete reports exit `1`. Empty results never prove zero impact.
+
+- **`lineage OBJECT --column COL`** and both Lineage screens trace SQL columns upstream only. `source_columns` entries marked `(unknown mapping)`, `(ambiguous node)` or `(unresolved node)` are not verified origins. Implicit INSERT targets cannot be inferred from SELECT aliases. Rebuild older graphs to trace procedure and trigger mappings.
+
 - **`coop-data-doc impact`**: Computes the downstream impact of changed nodes against a baseline graph (either via `--baseline PATH` or `--git REF`). Can also seed impact from specific files using `--files`. Outputs JSON or markdown. With `--git REF` the committed graph is read at the built graph's path relative to the git worktree that holds the config (so a config below the worktree root, or an output folder beside it, reads its own baseline); an output folder outside that worktree is a clear error.
   - JSON shape: `{"<node_id>": ["<downstream_node_id_1>", "<downstream_node_id_2>", ...]}`. It maps seeded/changed node IDs to their downstream node IDs.
 
